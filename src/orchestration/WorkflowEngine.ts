@@ -252,6 +252,26 @@ export class WorkflowEngine {
     this.crashErr = e;
   }
 
+  /**
+   * F77: a stage that ignores the abort signal past the shutdown grace must not leave its task
+   * `assigned` / `running` / `verifying` after the session ended: it is marked `interrupted`
+   * (recovery resumes it). Whatever that stage does later cannot advance the task (§9 has no edge out
+   * of `interrupted` without recovery), and its late exception is absorbed by recoverFromCrash.
+   */
+  private async interruptAbandoned(): Promise<void> {
+    const { runId, sm } = this.d;
+    for (const taskId of [...this.active.keys()]) {
+      try {
+        const t = await this.task(taskId);
+        if (t.state === 'assigned' || t.state === 'running' || t.state === 'verifying') {
+          await sm.transition(runId, taskId, 'interrupted', { reason: 'shutdown_grace_expired' });
+        }
+      } catch {
+        // best effort: finish() must still complete
+      }
+    }
+  }
+
   /** Stop launching, cancel running work (it ends `interrupted`), then finish. Idempotent. */
   async requestStop(reason: string): Promise<EngineOutcome | null> {
     if (!this.stopReason) {
@@ -963,6 +983,7 @@ export class WorkflowEngine {
         Promise.allSettled([...this.active.values()]),
         sleep(this.d.shutdownGraceMs ?? SHUTDOWN_GRACE_MS),
       ]);
+      await this.interruptAbandoned();
     }
     // Reporter runs at the end of every run, including on stop (doc 01 §3.5). It is non-fatal.
     const reportExec = executionIdOf(discoveryTaskIdOf(runId, Math.max(1, this.cycle)), 1, 'report');

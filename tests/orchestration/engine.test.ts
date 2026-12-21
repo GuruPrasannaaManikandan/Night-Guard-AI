@@ -24,6 +24,23 @@ import { RUN_ID, harness, session } from '../fakes/fixtures.js';
 import { BASE_SHA, REPO_ID, fakeServices, issue, memoryRegistry, retryPolicy } from '../fakes/services.js';
 import type { MemoryStateStore } from '../fakes/MemoryStateStore.js';
 
+/**
+ * Most intervals in progress at one instant (sweep line). Not "how many intervals intersect a given
+ * one": with limit 2, E [0,10], F [5,20], G [15,25] all intersect F, yet at most 2 ever run together.
+ * That wrong metric made the F43 test fail intermittently under load.
+ */
+export function maxSimultaneous(spans: readonly { start: number; end: number }[]): number {
+  const points = spans.flatMap((t) => [
+    { at: t.start, d: 1 },
+    { at: t.end, d: -1 },
+  ]);
+  points.sort((a, b) => a.at - b.at || a.d - b.d); // an end at the same instant frees the slot first
+  let now = 0;
+  let peak = 0;
+  for (const p of points) peak = Math.max(peak, (now += p.d));
+  return peak;
+}
+
 interface Spec {
   issues: { key: string; file?: string }[][]; // per discovery cycle
   repairMs?: number;
@@ -32,6 +49,8 @@ interface Spec {
   verifyThrows?: Record<string, number>; // key → number of attempts on which the verify stage THROWS
   unavailable?: ('verifier' | 'repair')[]; // agents marked failed before the run starts
   discoverMs?: number;
+  verifyMs?: number;
+  repairIgnoresAbortMs?: number; // the repair stage keeps running this long, ignoring the abort signal
   discoverThrows?: boolean;
   reportThrows?: boolean; // discovery duration (fails when aborted, like the real DiscoverStage)
   /** RecoveryService.apply stand-in (Deeraj's service is a test fake here): mutates state via the SM. */
@@ -58,6 +77,17 @@ async function run(spec: Spec) {
     onCheckpointFailure: (e) => engine?.onCheckpointFailure(e),
   });
   const timeline: { key: string; start: number; end: number; attempt: number }[] = [];
+  // Clock-free concurrency evidence: tasks inside an agent stage right now (repair or verify), and the peak.
+  const inFlight = {
+    now: 0,
+    peak: 0,
+    enter(): void {
+      this.peak = Math.max(this.peak, ++this.now);
+    },
+    exit(): void {
+      this.now--;
+    },
+  };
   const keyOf = (t: Task) => t.issueId.replace('sonar:', '');
   let cycle = 0;
   const taskIds: Record<string, string> = {};
@@ -157,11 +187,16 @@ async function run(spec: Spec) {
     repair: {
       async run({ task }, ctx): Promise<Result<RepairOutput>> {
         const key = keyOf(task);
-        const start = Date.now();
-        await new Promise((r) => setTimeout(r, spec.repairMs ?? 20));
+        const start = performance.now(); // monotonic: a wall-clock step cannot fake an overlap
+        inFlight.enter();
+        try {
+          await new Promise((r) => setTimeout(r, spec.repairIgnoresAbortMs ?? spec.repairMs ?? 20));
+        } finally {
+          inFlight.exit();
+        }
         const n = (repairAttempts.get(key) ?? 0) + 1;
         repairAttempts.set(key, n);
-        timeline.push({ key, start, end: Date.now(), attempt: task.attempt });
+        timeline.push({ key, start, end: performance.now(), attempt: task.attempt });
         if (n <= (spec.repairThrows?.[key] ?? 0)) throw new Error(`repair stage crashed for ${key}`);
         if (ctx.signal.aborted)
           return { ok: false, error: makeError('TIRION_INTERRUPTED', 'aborted', 't', 'r') };
@@ -193,6 +228,9 @@ async function run(spec: Spec) {
         const key = Object.entries(taskIds).find(([, id]) => id === execution.taskId)?.[0] as string;
         const n = verifyCalls.get(key) ?? 0;
         verifyCalls.set(key, n + 1);
+        inFlight.enter();
+        await new Promise((r) => setTimeout(r, spec.verifyMs ?? 0));
+        inFlight.exit();
         if (n < (spec.verifyThrows?.[key] ?? 0)) throw new Error(`verify stage crashed for ${key}`);
         ctx.onOmegaRun?.(`omega-run-${key}-${n + 1}`);
         const decision = spec.verdicts?.[key]?.[n] ?? 'accepted';
@@ -245,6 +283,7 @@ async function run(spec: Spec) {
     ...h,
     engine,
     timeline,
+    inFlight,
     taskIds,
     svc,
     dispatcher,
@@ -267,11 +306,9 @@ describe('F43 Execution Coordination', () => {
     });
     const out = await r.engine.start(session());
     expect(out.state).toBe('completed');
-    for (const t of r.timeline) {
-      const overlapping = r.timeline.filter((o) => o.start < t.end && o.end > t.start).length;
-      expect(overlapping).toBeLessThanOrEqual(2);
-    }
+    expect(maxSimultaneous(r.timeline)).toBeLessThanOrEqual(2);
     expect(r.engine.peakConcurrency).toBe(2);
+    expect(r.inFlight.peak).toBeLessThanOrEqual(2);
     expect(Object.values(r.tasks()).every((t) => t.state === 'accepted')).toBe(true);
     expect(r.store.eventsOf('task.started')).toHaveLength(4);
     expect(r.store.eventsOf('task.finished')).toHaveLength(4);
@@ -883,5 +920,69 @@ describe('F43 guarded assertion: never start a task with unmet dependencies', ()
     expect(r.engine.crashError?.message).toMatch(/unmet dependencies/);
     expect(r.timeline.some((t) => t.key === 'B')).toBe(false); // B never ran
     expect(Object.values(r.tasks()).filter((t) => ACTIVE.includes(t.state))).toEqual([]);
+  });
+});
+
+describe('F43 concurrency limit under retries, failures and slow verification', () => {
+  it('8 tasks, maxConcurrentTasks 2, retries and a failure: never more than 2 tasks in an agent stage', async () => {
+    const keys = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+    const r = await run({
+      issues: [keys.map((key) => ({ key }))],
+      repairMs: 15,
+      verifyMs: 10,
+      repairFails: { B: 1, E: 1, H: 9 }, // B and E retried once, H exhausts its attempts
+      verdicts: { C: ['rejected', 'accepted'] },
+      limits: { maxConcurrentTasks: 2 },
+    });
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('completed');
+    expect(r.inFlight.peak).toBe(2);
+    expect(r.engine.peakConcurrency).toBeLessThanOrEqual(2);
+    expect(maxSimultaneous(r.timeline)).toBeLessThanOrEqual(2);
+    const states = Object.fromEntries(keys.map((k) => [k, stateOf(r.store, r.taskIds[k])?.state]));
+    expect(states).toMatchObject({ A: 'accepted', B: 'accepted', C: 'accepted', E: 'accepted', H: 'failed' });
+  });
+});
+
+describe('maxSimultaneous (the F43 metric)', () => {
+  it('counts the peak at one instant, not intervals intersecting one interval', () => {
+    expect(
+      maxSimultaneous([
+        { start: 0, end: 10 },
+        { start: 5, end: 20 },
+        { start: 15, end: 25 },
+      ]),
+    ).toBe(2);
+    expect(
+      maxSimultaneous([
+        { start: 0, end: 10 },
+        { start: 1, end: 10 },
+        { start: 2, end: 10 },
+      ]),
+    ).toBe(3);
+    expect(
+      maxSimultaneous([
+        { start: 0, end: 10 },
+        { start: 10, end: 20 },
+      ]),
+    ).toBe(1);
+  });
+});
+
+describe('F77: a stage that ignores the abort signal past the shutdown grace', () => {
+  it('its task ends interrupted (not running) and the session ends stopped; the late result changes nothing', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], repairIgnoresAbortMs: 2_600 });
+    const done = r.engine.start(session());
+    await new Promise((res) => setTimeout(res, 80));
+    const out = await r.engine.requestStop('SIGTERM'); // harness grace: 2 s
+    expect(out).toEqual({ state: 'stopped', reason: 'SIGTERM' });
+    expect(stateOf(r.store, r.taskIds.A)).toMatchObject({
+      state: 'interrupted',
+      stateReason: 'shutdown_grace_expired',
+    });
+    await done;
+    await new Promise((res) => setTimeout(res, 800)); // the abandoned stage returns now
+    expect(stateOf(r.store, r.taskIds.A)?.state).toBe('interrupted');
+    expect(r.store.states.get(RUN_ID)?.session.state).toBe('stopped');
   });
 });
