@@ -1,0 +1,398 @@
+{
+  "$ref": "#/definitions/NightGuardConfig",
+  "definitions": {
+    "NightGuardConfig": {
+      "type": "object",
+      "properties": {
+        "$schema": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "default": "."
+            },
+            "exclude": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": [
+                ".git",
+                "node_modules",
+                "dist",
+                "build",
+                "coverage",
+                ".nightguard"
+              ]
+            },
+            "protectedPaths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": [
+                ".github/**",
+                "**/*.lock",
+                "**/.env*"
+              ]
+            },
+            "defaultBranchOverride": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false,
+          "default": {}
+        },
+        "workflows": {
+          "type": "object",
+          "properties": {
+            "tech_debt": {
+              "type": "boolean",
+              "default": true
+            },
+            "pr_monitoring": {
+              "type": "boolean",
+              "default": false
+            },
+            "flaky_tests": {
+              "type": "boolean",
+              "default": false
+            },
+            "dependencies": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "additionalProperties": false,
+          "default": {}
+        },
+        "sonar": {
+          "type": "object",
+          "properties": {
+            "baseUrl": {
+              "type": "string",
+              "format": "uri",
+              "default": "https://sonarcloud.io"
+            },
+            "organization": {
+              "type": "string",
+              "default": ""
+            },
+            "projectKey": {
+              "type": "string",
+              "default": ""
+            },
+            "analysisMode": {
+              "type": "string",
+              "enum": [
+                "branch",
+                "pull_request"
+              ],
+              "default": "branch"
+            },
+            "issueFilter": {
+              "type": "object",
+              "properties": {
+                "types": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "CODE_SMELL",
+                      "BUG",
+                      "VULNERABILITY",
+                      "SECURITY_HOTSPOT"
+                    ]
+                  },
+                  "default": [
+                    "CODE_SMELL",
+                    "BUG"
+                  ]
+                },
+                "severities": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "BLOCKER",
+                      "CRITICAL",
+                      "MAJOR",
+                      "MINOR",
+                      "INFO"
+                    ]
+                  },
+                  "default": [
+                    "MAJOR",
+                    "CRITICAL",
+                    "MINOR"
+                  ]
+                },
+                "rules": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "default": []
+                }
+              },
+              "additionalProperties": false,
+              "default": {
+                "types": [
+                  "CODE_SMELL",
+                  "BUG"
+                ],
+                "severities": [
+                  "MAJOR",
+                  "CRITICAL",
+                  "MINOR"
+                ],
+                "rules": []
+              }
+            }
+          },
+          "additionalProperties": false,
+          "default": {}
+        },
+        "github": {
+          "type": "object",
+          "properties": {
+            "draftPullRequests": {
+              "type": "boolean",
+              "default": true
+            },
+            "createPullRequests": {
+              "type": "boolean",
+              "default": true
+            }
+          },
+          "additionalProperties": false,
+          "default": {}
+        },
+        "omega": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "minLength": 1,
+              "default": "openai:gpt-4o-mini"
+            },
+            "maxRunDurationMs": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "default": 600000
+            },
+            "storeDir": {
+              "type": "string",
+              "minLength": 1,
+              "default": ".nightguard/omega"
+            }
+          },
+          "additionalProperties": false,
+          "default": {}
+        },
+        "tirion": {
+          "type": "object",
+          "properties": {
+            "binary": {
+              "type": "string",
+              "minLength": 1,
+              "default": "tirion"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "ask",
+                "plan",
+                "build",
+                "orchestrate",
+                "freehand"
+              ],
+              "default": "build"
+            },
+            "permissionMode": {
+              "type": "string",
+              "enum": [
+                "fail-on-ask",
+                "allow-and-record"
+              ],
+              "default": "fail-on-ask"
+            },
+            "timeoutSec": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 3600,
+              "default": 900
+            },
+            "maxModelRequests": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 60
+            },
+            "extraArgs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            }
+          },
+          "additionalProperties": false,
+          "default": {}
+        },
+        "verification": {
+          "type": "object",
+          "properties": {
+            "buildCommand": {
+              "type": "string",
+              "default": "npm run build"
+            },
+            "testCommand": {
+              "type": "string",
+              "default": "npm test"
+            },
+            "junitPath": {
+              "type": "string",
+              "minLength": 1
+            },
+            "regression": {
+              "type": "boolean",
+              "default": true
+            },
+            "commandTimeoutSec": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 3600,
+              "default": 600
+            },
+            "qualityGateTimeoutSec": {
+              "type": "integer",
+              "minimum": 30,
+              "maximum": 3600,
+              "default": 900
+            }
+          },
+          "additionalProperties": false,
+          "default": {}
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "maxConcurrentTasks": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3,
+              "default": 1
+            },
+            "maxTasksPerRun": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            },
+            "maxAttempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 5,
+              "default": 2
+            },
+            "maxDurationMinutes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 720,
+              "default": 480
+            },
+            "rediscoverEveryMinutes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 720,
+              "default": 60
+            },
+            "stopWhenIdle": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "additionalProperties": false,
+          "default": {}
+        },
+        "workspace": {
+          "type": "object",
+          "properties": {
+            "dir": {
+              "type": "string",
+              "minLength": 1,
+              "default": ".nightguard/worktrees"
+            },
+            "keepRejected": {
+              "type": "boolean",
+              "default": true
+            }
+          },
+          "additionalProperties": false,
+          "default": {}
+        },
+        "logging": {
+          "type": "object",
+          "properties": {
+            "level": {
+              "type": "string",
+              "enum": [
+                "debug",
+                "info",
+                "warn",
+                "error"
+              ],
+              "default": "info"
+            },
+            "runsDir": {
+              "type": "string",
+              "minLength": 1,
+              "default": "runs"
+            },
+            "maxLogFileMB": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1024,
+              "default": 50
+            }
+          },
+          "additionalProperties": false,
+          "default": {}
+        },
+        "flaky": {
+          "type": "object",
+          "properties": {
+            "maxReruns": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 5
+            },
+            "minRuns": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 50,
+              "default": 5
+            },
+            "verifyRuns": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 100,
+              "default": 10
+            }
+          },
+          "additionalProperties": false,
+          "default": {}
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "$schema": "http://json-schema.org/draft-07/schema#"
+}

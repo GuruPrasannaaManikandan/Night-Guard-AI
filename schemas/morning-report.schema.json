@@ -1,0 +1,775 @@
+{
+  "$ref": "#/definitions/MorningReport",
+  "definitions": {
+    "MorningReport": {
+      "type": "object",
+      "properties": {
+        "reportVersion": {
+          "type": "number",
+          "const": 1
+        },
+        "generatedAt": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,3})?Z$"
+        },
+        "runId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "product": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "NightGuard AI"
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "name",
+            "version"
+          ],
+          "additionalProperties": false
+        },
+        "session": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "starting",
+                "failed_to_start",
+                "running",
+                "stopping",
+                "stopped",
+                "interrupted",
+                "recovering",
+                "completed",
+                "failed"
+              ]
+            },
+            "startedAt": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,3})?Z$"
+            },
+            "endedAt": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,3})?Z$"
+            },
+            "durationMs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "recoveries": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "state",
+            "startedAt",
+            "recoveries"
+          ],
+          "additionalProperties": false
+        },
+        "repository": {
+          "type": "object",
+          "properties": {
+            "fullName": {
+              "type": "string"
+            },
+            "rootPath": {
+              "type": "string"
+            },
+            "defaultBranch": {
+              "type": "string"
+            },
+            "baseSha": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "rootPath",
+            "defaultBranch",
+            "baseSha"
+          ],
+          "additionalProperties": false
+        },
+        "summary": {
+          "type": "object",
+          "properties": {
+            "issuesDiscovered": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "issuesPrioritised": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "repairAttempts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "accepted": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "rejected": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "failed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "pending": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "interrupted": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "awaitingHuman": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "pullRequests": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "issuesDiscovered",
+            "issuesPrioritised",
+            "repairAttempts",
+            "accepted",
+            "rejected",
+            "failed",
+            "pending",
+            "interrupted",
+            "awaitingHuman",
+            "pullRequests"
+          ],
+          "additionalProperties": false
+        },
+        "taskSummary": {
+          "type": "object",
+          "properties": {
+            "total": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "byState": {
+              "type": "object",
+              "properties": {
+                "queued": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "assigned": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "running": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "verifying": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "accepted": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "rejected": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "failed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "interrupted": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "retry_pending": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "awaiting_human_review": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "skipped": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "cancelled": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "queued",
+                "assigned",
+                "running",
+                "verifying",
+                "accepted",
+                "rejected",
+                "failed",
+                "interrupted",
+                "retry_pending",
+                "awaiting_human_review",
+                "skipped",
+                "cancelled"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "total",
+            "byState"
+          ],
+          "additionalProperties": false
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "taskId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "issueId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "title": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "queued",
+                  "assigned",
+                  "running",
+                  "verifying",
+                  "accepted",
+                  "rejected",
+                  "failed",
+                  "interrupted",
+                  "retry_pending",
+                  "awaiting_human_review",
+                  "skipped",
+                  "cancelled"
+                ]
+              },
+              "attempts": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "succeeded",
+                  "failed",
+                  "rejected",
+                  "skipped",
+                  "interrupted",
+                  "inconclusive",
+                  "not_attempted",
+                  "unavailable",
+                  "pending"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "changedFiles": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "verification": {
+                "type": "object",
+                "properties": {
+                  "build": {
+                    "type": "string",
+                    "enum": [
+                      "passed",
+                      "failed",
+                      "skipped",
+                      "unavailable",
+                      "timed_out",
+                      "pending"
+                    ]
+                  },
+                  "tests": {
+                    "type": "string",
+                    "enum": [
+                      "passed",
+                      "failed",
+                      "skipped",
+                      "unavailable",
+                      "timed_out",
+                      "pending"
+                    ]
+                  },
+                  "regression": {
+                    "type": "string",
+                    "enum": [
+                      "passed",
+                      "failed",
+                      "skipped",
+                      "unavailable",
+                      "timed_out",
+                      "pending"
+                    ]
+                  },
+                  "analysis": {
+                    "type": "string",
+                    "enum": [
+                      "success",
+                      "failed",
+                      "pending",
+                      "unavailable"
+                    ]
+                  },
+                  "qualityGate": {
+                    "type": "string",
+                    "enum": [
+                      "passed",
+                      "failed",
+                      "pending",
+                      "unavailable"
+                    ]
+                  },
+                  "issueResolved": {
+                    "type": "string",
+                    "enum": [
+                      "yes",
+                      "no",
+                      "inconclusive"
+                    ]
+                  }
+                },
+                "required": [
+                  "build",
+                  "tests",
+                  "regression",
+                  "analysis",
+                  "qualityGate",
+                  "issueResolved"
+                ],
+                "additionalProperties": false
+              },
+              "pullRequest": {
+                "type": "object",
+                "properties": {
+                  "number": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "url": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "head": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "base": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "draft": {
+                    "type": "boolean"
+                  },
+                  "createdAt": {
+                    "type": "string",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,3})?Z$"
+                  },
+                  "reused": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "number",
+                  "url",
+                  "head",
+                  "base",
+                  "draft",
+                  "createdAt",
+                  "reused"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "taskId",
+              "issueId",
+              "title",
+              "state",
+              "attempts",
+              "outcome",
+              "changedFiles"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "qualityGate": {
+          "type": "object",
+          "properties": {
+            "mainBranch": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "passed",
+                        "failed",
+                        "pending",
+                        "unavailable"
+                      ]
+                    },
+                    "sonarStatus": {
+                      "type": "string",
+                      "enum": [
+                        "OK",
+                        "ERROR",
+                        "NONE",
+                        "WARN"
+                      ]
+                    },
+                    "conditions": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "metric": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "type": "string"
+                          },
+                          "actual": {
+                            "type": "string"
+                          },
+                          "threshold": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "metric",
+                          "status"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "analysisId": {
+                      "type": "string"
+                    },
+                    "retrievedAt": {
+                      "type": "string",
+                      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,3})?Z$"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "conditions",
+                    "retrievedAt"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "const": "unavailable"
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "required": [
+            "mainBranch"
+          ],
+          "additionalProperties": false
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "agentId": {
+                "type": "string",
+                "enum": [
+                  "scout",
+                  "planner",
+                  "repair",
+                  "verifier",
+                  "reporter"
+                ]
+              },
+              "tasksHandled": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "failures": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "lastStatus": {
+                "type": "string",
+                "enum": [
+                  "initialising",
+                  "idle",
+                  "running",
+                  "completed",
+                  "failed",
+                  "interrupted",
+                  "stale"
+                ]
+              }
+            },
+            "required": [
+              "agentId",
+              "tasksHandled",
+              "failures",
+              "lastStatus"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "recoveries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "runId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "recoveredAt": {
+                "type": "string",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,3})?Z$"
+              },
+              "fromCheckpointSeq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "completed": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "toResume": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "taskId": {
+                      "type": "string"
+                    },
+                    "action": {
+                      "type": "string",
+                      "enum": [
+                        "restart_stage",
+                        "rerun_verification",
+                        "reconcile_pr"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "taskId",
+                    "action"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "needsHuman": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "taskId": {
+                      "type": "string"
+                    },
+                    "reason": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "taskId",
+                    "reason"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "recovered",
+                  "partially_recovered",
+                  "failed"
+                ]
+              }
+            },
+            "required": [
+              "runId",
+              "recoveredAt",
+              "fromCheckpointSeq",
+              "completed",
+              "toResume",
+              "needsHuman",
+              "outcome"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "outcomes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "ref": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "task",
+                  "operation"
+                ]
+              },
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "succeeded",
+                  "failed",
+                  "rejected",
+                  "skipped",
+                  "interrupted",
+                  "inconclusive",
+                  "not_attempted",
+                  "unavailable",
+                  "pending"
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "ref",
+              "kind",
+              "outcome",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "humanActions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "taskId": {
+                "type": "string"
+              },
+              "action": {
+                "type": "string",
+                "minLength": 1
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "action",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "prSummaries": {
+          "type": "array",
+          "items": {}
+        },
+        "dependencies": {},
+        "sections": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "enum": [
+              "available",
+              "unavailable",
+              "not_configured",
+              "not_attempted"
+            ]
+          }
+        },
+        "narrative": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "generatedBy": {
+              "type": "string",
+              "const": "reporter-agent"
+            },
+            "model": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "generatedBy",
+            "model"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "reportVersion",
+        "generatedAt",
+        "runId",
+        "product",
+        "session",
+        "repository",
+        "summary",
+        "taskSummary",
+        "tasks",
+        "qualityGate",
+        "agents",
+        "recoveries",
+        "outcomes",
+        "humanActions",
+        "sections"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "$schema": "http://json-schema.org/draft-07/schema#"
+}
