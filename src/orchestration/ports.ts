@@ -30,6 +30,7 @@ import type {
   VerificationResult,
 } from '../contracts/verification.js';
 import type { Workspace } from '../contracts/workspace.js';
+import type { MorningReport } from '../contracts/report.js';
 
 // ---- Deeraj (doc 03) ----
 export interface RetryDecision {
@@ -134,4 +135,17 @@ export interface BranchDetector {
 }
 export interface Redactor {
   redact(text: string): string;
+}
+
+/**
+ * ASSUMPTION (flagged for Agneay): doc 04 §6 names `ReportBuilder.build(runId)` → MorningReport and three
+ * renderers but gives no signature. Orchestration needs only these two calls; Agneay's module should
+ * satisfy (or replace) this transcription.
+ */
+export interface ReportBuilder {
+  build(runId: RunId): Promise<Result<MorningReport>>;
+}
+export interface ReportRenderer {
+  /** Writes report.md / report.json / report.html; `narrative` is the reporter agent's paragraph. */
+  renderAll(report: MorningReport, narrative?: string): Promise<Result<string[]>>;
 }
