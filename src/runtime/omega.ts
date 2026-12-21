@@ -136,8 +136,11 @@ export function buildOmega(
   definitions: readonly LlmAgentDefinition[],
   toolset: AgentToolset,
 ): OmegaRuntimeHandle {
-  const providers = cfg.providers ?? [createProviderFromModel(cfg.model)];
-  const modelId = cfg.providers ? (cfg.providers[0] as ModelProvider).id : cfg.model;
+  // An empty `providers` array means "no override" (it used to read `.id` of undefined).
+  const custom = cfg.providers?.length ? cfg.providers : undefined;
+  if (!custom && !cfg.model?.trim()) throw new Error('no Omega model configured and no providers given');
+  const providers = custom ?? [createProviderFromModel(cfg.model)];
+  const modelId = custom ? (custom[0] as ModelProvider).id : cfg.model;
   const agents = new Map<LlmAgentId, OmegaAgent>();
   for (const d of definitions) {
     agents.set(

@@ -10,7 +10,7 @@
  * The engine never writes Task.state directly (TaskStateMachine only), never implements retry policy
  * (RetryPolicy port) or persistence (StateStore port).
  */
-import type { NightGuardError, Result, RunId, TaskId } from '../contracts/common.js';
+import type { AgentId, NightGuardError, Result, RunId, TaskId } from '../contracts/common.js';
 import type { EventBus } from '../contracts/events.js';
 import type { ExecutionLimits, MaintenanceSession, SessionState } from '../contracts/orchestration.js';
 import type { RecoveryRecord, RunState, StateStore } from '../contracts/persistence.js';
@@ -80,6 +80,8 @@ export class WorkflowEngine {
   private readonly retryTimers = new Map<TaskId, NodeJS.Timeout>();
   private readonly lastHandoff = new Map<string, HandoffRecord>();
   private readonly assignments = new Map<TaskId, TaskAssignment[]>();
+  /** Tasks left queued because their agent was unavailable (F40), with that agent. */
+  private readonly waitingForAgent = new Map<TaskId, AgentId>();
   private readonly controller = new AbortController();
   private session!: MaintenanceSession;
   private stopReason: string | null = null;
@@ -103,6 +105,17 @@ export class WorkflowEngine {
   }
   get signal(): AbortSignal {
     return this.controller.signal;
+  }
+
+  /** True while the task waits for an agent that is still unavailable; clears once it is available. */
+  private stillWaitingForAgent(taskId: TaskId): boolean {
+    const agentId = this.waitingForAgent.get(taskId);
+    if (!agentId) return false;
+    if (this.d.tracker.isAvailable(agentId)) {
+      this.waitingForAgent.delete(taskId);
+      return false;
+    }
+    return true;
   }
 
   /** F40: every assignment made for a task in this run (repair, verify), with omegaRunId once known. */
@@ -134,9 +147,78 @@ export class WorkflowEngine {
       if (!this.d.recovery)
         throw new NightGuardFailure(makeError('RECOVERY_UNSAFE', 'no RecoveryService', C, 'resume'));
       await this.d.recovery.apply(record); // Deeraj: reconciles interrupted tasks through the state machine
+      await this.continueRecoveredTasks(record);
       return this.run(true);
     })();
     return this.done;
+  }
+
+  /**
+   * After RecoveryService.apply (doc 03 §5), make every non-terminal task runnable again so none is
+   * stranded (the loop only launches `queued` tasks):
+   *   retry_pending (restart_stage)      → queued; attempt kept when the task was only `assigned` when
+   *                                        interrupted (nothing ran), else attempt+1 (D6); over budget ⇒ failed
+   *   verifying (rerun_verification)     → retry_pending → queued (attempt+1): the RepairExecution to
+   *                                        re-verify can't be read back without StateStore.readArtifact
+   *                                        (proposal), so the stage restarts, which doc 03 §5 also uses
+   *                                        when the patch can't be matched
+   *   accepted (reconcile_pr), terminal  → untouched (RecoveryService links the existing PR)
+   *   interrupted / assigned / running   → left over by apply: awaiting_human_review (never guessed)
+   */
+  private async continueRecoveredTasks(record: RecoveryRecord): Promise<void> {
+    const { runId, sm, bus } = this.d;
+    const actions = new Map(record.toResume.map((r) => [r.taskId, r.action]));
+    const state = await this.load();
+    for (const t of Object.values(state.tasks)) {
+      const action = actions.get(t.taskId);
+      try {
+        if (t.state === 'retry_pending') {
+          await this.requeueRecovered(t, (await this.stateBeforeInterrupt(t.taskId)) === 'assigned');
+        } else if (t.state === 'verifying') {
+          await sm.transition(runId, t.taskId, 'retry_pending', { reason: action ?? 'rerun_verification' });
+          await this.requeueRecovered(await this.task(t.taskId), false);
+        } else if (t.state === 'interrupted' || t.state === 'assigned' || t.state === 'running') {
+          if (t.state !== 'interrupted') {
+            await sm.transition(runId, t.taskId, 'interrupted', { reason: 'not_reconciled_by_recovery' });
+          }
+          await sm.transition(runId, t.taskId, 'awaiting_human_review', {
+            reason: 'not_reconciled_by_recovery',
+          });
+        }
+      } catch (err) {
+        await bus.emit({
+          runId,
+          type: 'recovery.failed',
+          taskId: t.taskId,
+          status: 'failed',
+          error: toNightGuardError(err, 'RECOVERY_UNSAFE', C, 'continueRecoveredTasks', {
+            runId,
+            taskId: t.taskId,
+          }),
+          data: { state: t.state, action: action ?? null },
+        });
+      }
+    }
+  }
+
+  private async requeueRecovered(t: Task, keepAttempt: boolean): Promise<void> {
+    const { runId, sm } = this.d;
+    if (!keepAttempt && t.attempt >= t.maxAttempts) {
+      await sm.transition(runId, t.taskId, 'failed', { reason: 'retries_exhausted' });
+      return this.afterTerminal(t.taskId, 'failed');
+    }
+    await sm.transition(runId, t.taskId, 'queued', { keepAttempt, reason: 'resumed' });
+  }
+
+  /** The state a task left when it was last interrupted (from the persisted event log). */
+  private async stateBeforeInterrupt(taskId: TaskId): Promise<string | undefined> {
+    let from: string | undefined;
+    for await (const e of this.d.store.readEvents(this.d.runId)) {
+      if (e.type === 'task.state_changed' && e.taskId === taskId && e.data.to === 'interrupted') {
+        from = String(e.data.from);
+      }
+    }
+    return from;
   }
 
   /** Stop launching, cancel running work (it ends `interrupted`), then finish. Idempotent. */
@@ -197,9 +279,11 @@ export class WorkflowEngine {
 
       const budgetSpent = this.startedIds.size >= limits.maxTasksPerRun;
       // Ready tasks that can never start (task budget spent) do not keep the run alive.
+      // ...nor do tasks waiting for an agent that is still unavailable (F40).
       const launchable = this.graph
         .ready(this.states(await this.load()))
-        .filter((id) => !budgetSpent || this.startedIds.has(id));
+        .filter((id) => !budgetSpent || this.startedIds.has(id))
+        .filter((id) => !this.stillWaitingForAgent(id));
       const idle = this.active.size === 0 && this.retryTimers.size === 0 && launchable.length === 0;
       if (idle && (budgetSpent || limits.stopWhenIdle)) break;
       if (this.now() >= nextDiscovery && !budgetSpent) {
@@ -228,6 +312,7 @@ export class WorkflowEngine {
     const ready = this.graph
       .ready(states)
       .filter((id) => !this.active.has(id))
+      .filter((id) => !this.stillWaitingForAgent(id))
       .map((id) => state.tasks[id] as Task)
       .sort((a, b) => b.score - a.score);
     while (this.active.size < limits.maxConcurrentTasks && ready.length > 0) {
@@ -240,8 +325,9 @@ export class WorkflowEngine {
         return;
       }
       const task = ready.shift() as Task;
+      const firstLaunch = !this.startedIds.has(task.taskId);
       this.startedIds.add(task.taskId); // F78: counts distinct tasks, retries do not consume budget
-      const p = this.runTask(task.taskId)
+      const p = this.runTask(task.taskId, firstLaunch)
         .catch((err) => this.recoverFromCrash(task.taskId, err))
         .finally(() => {
           this.active.delete(task.taskId);
@@ -388,11 +474,14 @@ export class WorkflowEngine {
 
   private async endDiscovery(
     dt: string,
-    state: 'completed' | 'failed',
+    requested: 'completed' | 'failed',
     created: TaskId[],
     linked: TaskId[],
     error?: NightGuardError,
   ): Promise<boolean> {
+    // A discovery cut short by a stop request is `interrupted`, not `failed` (DiscoveryCycle.state).
+    const state: 'completed' | 'failed' | 'interrupted' =
+      requested === 'failed' && this.stopReason ? 'interrupted' : requested;
     const { runId, store, bus } = this.d;
     await store.update(runId, (s) => {
       const c = s.discoveries[dt];
@@ -407,7 +496,7 @@ export class WorkflowEngine {
       runId,
       type: 'discovery.completed',
       taskId: dt,
-      status: state === 'completed' ? 'succeeded' : 'failed',
+      status: state === 'completed' ? 'succeeded' : state === 'interrupted' ? 'info' : 'failed',
       ...(error ? { error } : {}),
       data: { cycle: this.cycle, state, created: created.length, linked: linked.length },
     });
@@ -415,7 +504,7 @@ export class WorkflowEngine {
   }
 
   // ------------------------------------------------------------------ one task
-  private async runTask(taskId: TaskId): Promise<void> {
+  private async runTask(taskId: TaskId, firstLaunch = false): Promise<void> {
     const { runId, sm, bus, handoffs, tracker, store } = this.d;
     let task = await this.task(taskId);
     const blocked = this.graph.blockedBy(taskId, this.states(await this.load()));
@@ -438,16 +527,25 @@ export class WorkflowEngine {
     }
     const assigned = await this.d.dispatcher.dispatch(task, 'repair');
     if (!assigned.ok) {
-      await bus.emit({
-        runId,
-        type: 'task.handoff_failed',
-        taskId,
-        status: 'failed',
-        error: assigned.error,
-        data: { from: 'planner', to: 'repair' },
-      });
-      return; // stays queued (F40); retried on a later tick
+      // F40: the task stays queued. A task that never started gives its budget slot back (F78), and the
+      // failure is reported once per waiting period, not on every tick.
+      if (firstLaunch) this.startedIds.delete(taskId);
+      const agentId = this.d.dispatcher.agentFor(task.kind, 'repair');
+      const newlyWaiting = !this.waitingForAgent.has(taskId);
+      if (assigned.error.code === 'AGENT_UNAVAILABLE' && agentId) this.waitingForAgent.set(taskId, agentId);
+      if (newlyWaiting) {
+        await bus.emit({
+          runId,
+          type: 'task.handoff_failed',
+          taskId,
+          status: 'failed',
+          error: assigned.error,
+          data: { from: 'planner', to: 'repair', reason: assigned.error.code },
+        });
+      }
+      return;
     }
+    this.waitingForAgent.delete(taskId);
     this.recordAssignment(assigned.value);
     const repairExec = assigned.value.executionId;
     task = await sm.transition(runId, taskId, 'running', { stage: 'repair', executionId: repairExec });

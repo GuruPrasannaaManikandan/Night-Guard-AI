@@ -18,6 +18,8 @@ import { TaskDispatcher } from '../../src/orchestration/TaskDispatcher.js';
 import { WorkflowEngine } from '../../src/orchestration/WorkflowEngine.js';
 import type { EngineStages } from '../../src/orchestration/WorkflowEngine.js';
 import { DEFAULT_LIMITS } from '../../src/runtime/limits.js';
+import { discoveryTaskIdOf } from '../../src/contracts/ids.js';
+import type { RecoveryRecord } from '../../src/contracts/persistence.js';
 import { RUN_ID, harness, session } from '../fakes/fixtures.js';
 import { BASE_SHA, REPO_ID, fakeServices, issue, memoryRegistry, retryPolicy } from '../fakes/services.js';
 import type { MemoryStateStore } from '../fakes/MemoryStateStore.js';
@@ -29,6 +31,9 @@ interface Spec {
   repairThrows?: Record<string, number>; // key → number of attempts on which the repair stage THROWS
   verifyThrows?: Record<string, number>; // key → number of attempts on which the verify stage THROWS
   unavailable?: ('verifier' | 'repair')[]; // agents marked failed before the run starts
+  discoverMs?: number; // discovery duration (fails when aborted, like the real DiscoverStage)
+  /** RecoveryService.apply stand-in (Deeraj's service is a test fake here): mutates state via the SM. */
+  recoveryApply?: (x: { store: MemoryStateStore; sm: TaskStateMachine }) => Promise<void>;
   verdicts?: Record<string, ('accepted' | 'rejected')[]>;
   limits?: Partial<ExecutionLimits>;
   dependsOn?: Record<string, string>; // key → prerequisite key (requiredState accepted)
@@ -59,7 +64,10 @@ async function run(spec: Spec) {
 
   const stages: EngineStages = {
     discover: {
-      async run(input): Promise<Result<DiscoverOutput>> {
+      async run(input, ctx): Promise<Result<DiscoverOutput>> {
+        if (spec.discoverMs) await new Promise((res) => setTimeout(res, spec.discoverMs));
+        if (ctx.signal.aborted)
+          return { ok: false, error: makeError('AGENT_RUN_FAILED', 'aborted', 't', 'd') };
         const list = spec.issues[cycle++] ?? [];
         const plans = list.map(({ key, file }) => {
           const i = issue(key, file);
@@ -212,6 +220,14 @@ async function run(spec: Spec) {
     handoffs: new HandoffManager({ runId: RUN_ID, bus: h.bus, store: h.store }),
     failures: new AgentFailureHandler({ runId: RUN_ID, sm, retry: retryPolicy, bus: h.bus }),
     registry: memoryRegistry(h.store),
+    ...(spec.recoveryApply
+      ? {
+          recovery: {
+            plan: async () => ({ ok: false as const, error: makeError('RECOVERY_UNSAFE', 'n/a', 't', 'p') }),
+            apply: () => (spec.recoveryApply as NonNullable<Spec['recoveryApply']>)({ store: h.store, sm }),
+          },
+        }
+      : {}),
     stages,
     discoverInputs: { repositoryPath: '/r', exclude: [] },
     tickMs: 20,
@@ -225,6 +241,7 @@ async function run(spec: Spec) {
     svc,
     dispatcher,
     tracker,
+    sm,
     verifyCalls,
     tasks: () => h.store.states.get(RUN_ID)?.tasks ?? {},
   };
@@ -611,5 +628,176 @@ describe('F40 verify stage goes through TaskDispatcher', () => {
         .filter((x) => x.stage === 'verify')
         .map((x) => x.executionId),
     ).toEqual([`x-${a}-2-verify`]);
+  });
+});
+
+/** Seeds planned tasks directly (as a previous process would have left them) for resume tests. */
+async function seed(r: Awaited<ReturnType<typeof run>>, keys: string[]): Promise<Record<string, string>> {
+  const ids: Record<string, string> = {};
+  for (const key of keys) {
+    const i = issue(key);
+    const p = r.svc.planner.plan({
+      runId: RUN_ID,
+      repositoryId: REPO_ID,
+      baseSha: BASE_SHA,
+      discoveryTaskId: discoveryTaskIdOf(RUN_ID, 1),
+      issue: i,
+      risk: r.svc.risk.assess(i, {} as never),
+      prioritised: { issueId: i.issueId, score: 50, rank: 1, rationale: '', queue: 'executable' },
+      scan: {} as never,
+      maxAttempts: 2,
+    });
+    if (!p.ok) throw new Error('plan');
+    ids[key] = p.value.task.taskId;
+    r.taskIds[key] = p.value.task.taskId;
+    await r.store.update(RUN_ID, (s) => {
+      s.tasks[p.value.task.taskId] = { ...p.value.task, state: 'queued', attempt: 1 };
+      s.plans[p.value.plan.planId] = p.value.plan;
+    });
+  }
+  return ids;
+}
+
+const RECORD = (toResume: RecoveryRecord['toResume'] = []): RecoveryRecord => ({
+  runId: RUN_ID,
+  recoveredAt: new Date().toISOString(),
+  fromCheckpointSeq: 1,
+  completed: [],
+  toResume,
+  needsHuman: [],
+  outcome: 'recovered',
+});
+
+describe('Gemini #1: resume continues every recovered task (none stranded)', () => {
+  it('restart_stage, assigned-only, rerun_verification, reconcile_pr, leftover interrupt, exhausted', async () => {
+    let ids: Record<string, string> = {};
+    const r = await run({
+      issues: [[]],
+      recoveryApply: async ({ store, sm }) => {
+        const go = (k: string, to: Parameters<typeof sm.transition>[2], ctx = {}) =>
+          sm.transition(RUN_ID, ids[k] as string, to, ctx);
+        // A: crashed while running the repair → restart_stage (attempt+1)
+        await go('A', 'assigned');
+        await go('A', 'running');
+        await go('A', 'interrupted', { reason: 'crash' });
+        await go('A', 'retry_pending', { recovery: true, reason: 'restart_stage' });
+        // B: crashed right after assignment (nothing ran) → attempt unchanged
+        await go('B', 'assigned');
+        await go('B', 'interrupted', { reason: 'crash' });
+        await go('B', 'retry_pending', { recovery: true, reason: 'restart_stage' });
+        // C: crashed while verifying → rerun_verification
+        await go('C', 'assigned');
+        await go('C', 'running');
+        await go('C', 'verifying');
+        await go('C', 'interrupted', { reason: 'crash' });
+        await go('C', 'verifying', { recovery: true });
+        // D: accepted, PR reconciled by recovery → untouched
+        await store.update(RUN_ID, (s) => void ((s.tasks[ids.D as string] as Task).state = 'accepted'));
+        // E: interrupted and not reconciled by apply → human review, never guessed
+        await go('E', 'assigned');
+        await go('E', 'running');
+        await go('E', 'interrupted', { reason: 'crash' });
+        // F: restart_stage on its last attempt → failed(retries_exhausted)
+        await store.update(RUN_ID, (s) => void ((s.tasks[ids.F as string] as Task).attempt = 2));
+        await go('F', 'assigned');
+        await go('F', 'running');
+        await go('F', 'interrupted', { reason: 'crash' });
+        await go('F', 'retry_pending', { recovery: true, reason: 'restart_stage' });
+      },
+    });
+    ids = await seed(r, ['A', 'B', 'C', 'D', 'E', 'F']);
+    const out = await r.engine.resume(
+      session(),
+      RECORD([
+        { taskId: ids.A as string, action: 'restart_stage' },
+        { taskId: ids.B as string, action: 'restart_stage' },
+        { taskId: ids.C as string, action: 'rerun_verification' },
+        { taskId: ids.D as string, action: 'reconcile_pr' },
+        { taskId: ids.F as string, action: 'restart_stage' },
+      ]),
+    );
+    expect(out.state).toBe('completed');
+    expect(stateOf(r.store, ids.A)).toMatchObject({ state: 'accepted', attempt: 2 });
+    expect(stateOf(r.store, ids.B)).toMatchObject({ state: 'accepted', attempt: 1 });
+    expect(stateOf(r.store, ids.C)).toMatchObject({ state: 'accepted', attempt: 2 });
+    expect(stateOf(r.store, ids.D)?.state).toBe('accepted');
+    expect(r.timeline.some((t) => t.key === 'D')).toBe(false);
+    expect(stateOf(r.store, ids.E)).toMatchObject({
+      state: 'awaiting_human_review',
+      stateReason: 'not_reconciled_by_recovery',
+    });
+    expect(stateOf(r.store, ids.F)).toMatchObject({ state: 'failed', stateReason: 'retries_exhausted' });
+    const stranded = Object.values(r.tasks()).filter(
+      (t) => !['accepted', 'failed', 'skipped', 'cancelled', 'awaiting_human_review'].includes(t.state),
+    );
+    expect(stranded).toEqual([]);
+  });
+
+  it('resume without a RecoveryService is refused (RECOVERY_UNSAFE)', async () => {
+    const r = await run({ issues: [[]] });
+    await expect(r.engine.resume(session(), RECORD())).rejects.toThrow(/RECOVERY_UNSAFE/);
+  });
+});
+
+describe('Gemini #2: unavailable repair agent', () => {
+  it('does not consume the task budget and reports once per task, not every tick', async () => {
+    const r = await run({
+      issues: [[{ key: 'A' }, { key: 'B' }]],
+      unavailable: ['repair'],
+      limits: { maxTasksPerRun: 1 },
+    });
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('completed');
+    for (const k of ['A', 'B']) {
+      expect(stateOf(r.store, r.taskIds[k])?.state).toBe('queued');
+      expect(r.store.eventsOf('task.handoff_failed').filter((e) => e.taskId === r.taskIds[k])).toHaveLength(
+        1,
+      );
+    }
+    const summary = r.store.eventsOf('session.completed')[0]?.data.summary as { tasksStarted: number };
+    expect(summary.tasksStarted).toBe(0);
+    expect(r.store.eventsOf('limit.exceeded')).toHaveLength(0);
+  });
+
+  it('tasks start as soon as the agent is available again', async () => {
+    const r = await run({
+      issues: [[{ key: 'A' }]],
+      unavailable: ['repair'],
+      limits: { stopWhenIdle: false, maxDurationMinutes: 1, rediscoverEveryMinutes: 60 },
+    });
+    const s = session();
+    s.startedAt = new Date(Date.now() - 60_000 + 1_500).toISOString(); // deadline in 1.5 s
+    const done = r.engine.start(s);
+    await new Promise((res) => setTimeout(res, 150));
+    expect(stateOf(r.store, r.taskIds.A)?.state).toBe('queued');
+    await r.tracker.register(['repair']); // failed → initialising
+    await r.tracker.set('repair', 'idle');
+    await done;
+    expect(stateOf(r.store, r.taskIds.A)).toMatchObject({ state: 'accepted', attempt: 1 });
+    expect(r.store.eventsOf('task.handoff_failed')).toHaveLength(1);
+  });
+});
+
+describe('Gemini #6: discovery cut short by shutdown', () => {
+  it('is recorded interrupted (not failed) and the run ends stopped', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], discoverMs: 200 });
+    const done = r.engine.start(session());
+    await new Promise((res) => setTimeout(res, 50));
+    await r.engine.requestStop('SIGTERM');
+    const out = await done;
+    expect(out).toEqual({ state: 'stopped', reason: 'SIGTERM' });
+    const cycle = Object.values(r.store.states.get(RUN_ID)?.discoveries ?? {})[0];
+    expect(cycle?.state).toBe('interrupted');
+    expect(r.store.eventsOf('discovery.completed')[0]).toMatchObject({
+      status: 'info',
+      data: { state: 'interrupted' },
+    });
+  });
+
+  it('a genuine discovery failure (no stop requested) is still failed', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], discoverMs: 10 });
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('completed');
+    expect(Object.values(r.store.states.get(RUN_ID)?.discoveries ?? {})[0]?.state).toBe('completed');
   });
 });

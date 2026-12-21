@@ -86,6 +86,38 @@ describe('F39 Agent Initialisation (real Omega runtime)', () => {
     if (!r.ok) expect(r.error.code).toBe('OMEGA_INIT_FAILED');
   });
 
+  it('Gemini #5: an empty providers array is "no override", never a crash', async () => {
+    const { bus, services, tracker } = await setup();
+    // no model and no providers ⇒ a clear OMEGA_INIT_FAILED, not "Cannot read properties of undefined"
+    const r = await new OmegaRuntimeFactory({ bus, tracker }).create(
+      RUN_ID,
+      { model: '', storeDir: storeDir(), maxRunDurationMs: 1000, providers: [] },
+      buildToolset(services),
+    );
+    expect(!r.ok && r.error.code).toBe('OMEGA_INIT_FAILED');
+    expect(!r.ok && r.error.message).not.toMatch(/undefined/);
+    expect(() =>
+      buildOmega(
+        { model: '', storeDir: storeDir(), maxRunDurationMs: 1000, providers: [] },
+        LLM_AGENT_DEFINITIONS,
+        buildToolset(services),
+      ),
+    ).toThrow('no Omega model configured');
+    // a model with providers: [] uses the model's own provider (same path as no providers at all)
+    const viaModel = await OmegaRuntimeFactory.probe(
+      {
+        model: 'nosuchvendor:model',
+        storeDir: storeDir(),
+        maxRunDurationMs: 1000,
+        probeTimeoutMs: 5000,
+        providers: [],
+      },
+      buildToolset(services),
+      RUN_ID,
+    );
+    expect(!viaModel.ok && viaModel.error.message).not.toMatch(/Cannot read properties/);
+  });
+
   it('an unknown real provider spec is rejected at init (no fake success)', async () => {
     const { services } = await setup();
     const r = await OmegaRuntimeFactory.probe(
