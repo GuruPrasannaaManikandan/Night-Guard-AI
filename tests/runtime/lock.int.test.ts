@@ -20,36 +20,68 @@ interface ChildResult {
   ok: boolean;
   code?: string;
   runId?: string;
+  acquiredAt: number;
+  releasedAt?: number;
 }
 
-function child(locksDir: string, holdMs: number, startAt: number): Promise<ChildResult> {
-  return new Promise((resolve, reject) => {
-    const p = spawn(
-      process.execPath,
-      [
-        '--experimental-transform-types',
-        '--no-warnings',
-        '--import',
-        pathToFileURL(REGISTER).href,
-        CHILD,
-        locksDir,
-        REPO,
-        String(holdMs),
-        String(startAt),
-      ],
-      { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
-    );
-    let out = '';
-    let err = '';
-    p.stdout.on('data', (d: Buffer) => (out += d.toString()));
-    p.stderr.on('data', (d: Buffer) => (err += d.toString()));
+interface Child {
+  ready: Promise<void>;
+  go(): void;
+  result: Promise<ChildResult>;
+}
+
+/** startAt 0: the child reports "ready" and waits for go(); otherwise it starts at that epoch ms. */
+function child(locksDir: string, holdMs: number, startAt = 0): Child {
+  const p = spawn(
+    process.execPath,
+    [
+      '--experimental-transform-types',
+      '--no-warnings',
+      '--import',
+      pathToFileURL(REGISTER).href,
+      CHILD,
+      locksDir,
+      REPO,
+      String(holdMs),
+      String(startAt),
+    ],
+    { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+  );
+  let out = '';
+  let err = '';
+  let onReady: () => void = () => undefined;
+  const ready = new Promise<void>((res) => (onReady = res));
+  p.stdout.on('data', (d: Buffer) => {
+    out += d.toString();
+    if (out.includes('ready\n')) onReady();
+  });
+  p.stderr.on('data', (d: Buffer) => (err += d.toString()));
+  const result = new Promise<ChildResult>((resolve, reject) => {
     p.on('error', reject);
     p.on('exit', (code) => {
       const line = out.trim().split('\n').pop();
-      if (code !== 0 || !line) return reject(new Error(`child exit ${code}: ${err || out}`));
+      if (code !== 0 || !line || line === 'ready')
+        return reject(new Error(`child exit ${code}: ${err || out}`));
       resolve(JSON.parse(line) as ChildResult);
     });
   });
+  return { ready, go: () => p.stdin.end('go\n'), result };
+}
+
+/** Every child is loaded first, then all are released together, so their acquires really race. */
+async function race(locksDir: string, n: number, holdMs: number): Promise<ChildResult[]> {
+  const kids = Array.from({ length: n }, () => child(locksDir, holdMs));
+  await Promise.all(kids.map((k) => k.ready));
+  for (const k of kids) k.go();
+  return Promise.all(kids.map((k) => k.result));
+}
+
+/** Mutual exclusion whatever the timing: no two holders' intervals overlap. */
+function expectNoOverlap(results: ChildResult[]): void {
+  const held = results.filter((r) => r.ok).sort((a, b) => a.acquiredAt - b.acquiredAt);
+  for (let i = 1; i < held.length; i++) {
+    expect(held[i]?.acquiredAt).toBeGreaterThanOrEqual(held[i - 1]?.releasedAt as number);
+  }
 }
 
 /** A pid that certainly belonged to a process that has exited. */
@@ -75,8 +107,8 @@ const manager = (locksDir: string) =>
 describe('F75 repository lock across real processes', () => {
   it('8 processes start at once: exactly one holds the lock, the others get RUN_LOCKED', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ng-lock-'));
-    const startAt = Date.now() + 1_500;
-    const results = await Promise.all(Array.from({ length: 8 }, () => child(dir, 1_500, startAt)));
+    const results = await race(dir, 8, 1_500);
+    expectNoOverlap(results);
     const winners = results.filter((r) => r.ok);
     expect(winners).toHaveLength(1);
     expect(results.filter((r) => !r.ok).every((r) => r.code === 'RUN_LOCKED')).toBe(true);
@@ -94,16 +126,16 @@ describe('F75 repository lock across real processes', () => {
         createdAt: new Date().toISOString(),
       }),
     );
-    const startAt = Date.now() + 1_500;
-    const results = await Promise.all(Array.from({ length: 8 }, () => child(dir, 1_500, startAt)));
+    const results = await race(dir, 8, 1_500);
+    expectNoOverlap(results);
     expect(results.filter((r) => r.ok)).toHaveLength(1);
     expect(results.filter((r) => !r.ok).every((r) => r.code === 'RUN_LOCKED')).toBe(true);
   }, 30_000);
 
   it('sequential runs: the next process gets the lock once the holder released it', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ng-lock-'));
-    const a = await child(dir, 0, 0);
-    const b = await child(dir, 0, 0);
+    const a = await child(dir, 0, 1).result;
+    const b = await child(dir, 0, 1).result;
     expect([a.ok, b.ok]).toEqual([true, true]);
     expect(a.runId).not.toBe(b.runId);
   }, 30_000);

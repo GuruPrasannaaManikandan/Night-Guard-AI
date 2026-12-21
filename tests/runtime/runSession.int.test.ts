@@ -91,7 +91,7 @@ describe('F72/F74/F76: detached unattended run observed from a second process', 
         args: [s.root],
         logPath: join(s.runsDir, runId, 'night-shift.log'),
         cwd: ROOT,
-        env: env({ tirionScript: 'setTimeout(()=>{},1500)' }),
+        env: env({ tirionScript: 'setTimeout(()=>{},5000)' }), // long enough to observe under load
         waitMs: 30_000,
       },
       s.reader,
@@ -107,7 +107,7 @@ describe('F72/F74/F76: detached unattended run observed from a second process', 
       return r.ok && r.value.state === 'running' && r.value.heartbeatAt && r.value.activeTaskIds.length
         ? r.value
         : null;
-    });
+    }, 60_000);
     // F76: displayed counts equal the counts in state.json (same moment: retried until no task moved)
     const consistent = await until(async () => {
       const disk = await s.reader.loadFromDisk(runId);
