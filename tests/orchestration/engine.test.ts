@@ -26,6 +26,8 @@ interface Spec {
   issues: { key: string; file?: string }[][]; // per discovery cycle
   repairMs?: number;
   repairFails?: Record<string, number>; // key → number of failing attempts (retryable)
+  repairThrows?: Record<string, number>; // key → number of attempts on which the repair stage THROWS
+  verifyThrows?: Record<string, number>; // key → number of attempts on which the verify stage THROWS
   verdicts?: Record<string, ('accepted' | 'rejected')[]>;
   limits?: Partial<ExecutionLimits>;
   dependsOn?: Record<string, string>; // key → prerequisite key (requiredState accepted)
@@ -145,6 +147,7 @@ async function run(spec: Spec) {
         const n = (repairAttempts.get(key) ?? 0) + 1;
         repairAttempts.set(key, n);
         timeline.push({ key, start, end: Date.now(), attempt: task.attempt });
+        if (n <= (spec.repairThrows?.[key] ?? 0)) throw new Error(`repair stage crashed for ${key}`);
         if (ctx.signal.aborted)
           return { ok: false, error: makeError('TIRION_INTERRUPTED', 'aborted', 't', 'r') };
         if (n <= (spec.repairFails?.[key] ?? 0))
@@ -175,6 +178,7 @@ async function run(spec: Spec) {
         const key = Object.entries(taskIds).find(([, id]) => id === execution.taskId)?.[0] as string;
         const n = verifyCalls.get(key) ?? 0;
         verifyCalls.set(key, n + 1);
+        if (n < (spec.verifyThrows?.[key] ?? 0)) throw new Error(`verify stage crashed for ${key}`);
         const decision = spec.verdicts?.[key]?.[n] ?? 'accepted';
         return ok({
           taskId: execution.taskId,
@@ -397,5 +401,95 @@ describe('F72 / F78 loop and limits', () => {
     r.store.failCheckpoint = false;
     await done;
     expect(r.timeline).toHaveLength(2);
+  });
+});
+
+describe('F46 regression: a stage that THROWS never leaves its task stuck', () => {
+  const ACTIVE = ['assigned', 'running', 'verifying'];
+
+  it('repair throws on every attempt ⇒ retried up to the limit, then failed; others unaffected', async () => {
+    const r = await run({
+      issues: [[{ key: 'A' }, { key: 'B' }, { key: 'C' }]],
+      repairThrows: { A: 99 },
+      dependsOn: { B: 'A' },
+      limits: { maxAttempts: 2 },
+    });
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('completed');
+    expect(stateOf(r.store, r.taskIds.A)).toMatchObject({
+      state: 'failed',
+      attempt: 2,
+      stateReason: 'retries_exhausted',
+    });
+    expect(stateOf(r.store, r.taskIds.B)).toMatchObject({
+      state: 'skipped',
+      stateReason: 'DEPENDENCY_FAILED',
+    });
+    expect(stateOf(r.store, r.taskIds.C)).toMatchObject({ state: 'accepted', attempt: 1 });
+    const failures = r.store.eventsOf('agent.failed').filter((e) => e.taskId === r.taskIds.A);
+    expect(failures).toHaveLength(2);
+    expect(failures[0]?.error).toMatchObject({
+      code: 'AGENT_RUN_FAILED',
+      details: { thrown: true, stage: 'repair' },
+    });
+    expect(failures[0]?.error?.message).toContain('repair stage crashed for A');
+    expect(r.store.eventsOf('retry.exhausted').filter((e) => e.taskId === r.taskIds.A)).toHaveLength(1);
+    expect(Object.values(r.tasks()).some((t) => ACTIVE.includes(t.state))).toBe(false);
+  });
+
+  it('repair throws once ⇒ retried and then accepted on attempt 2', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], repairThrows: { A: 1 } });
+    await r.engine.start(session());
+    expect(stateOf(r.store, r.taskIds.A)).toMatchObject({ state: 'accepted', attempt: 2 });
+    const toStates = r.store
+      .eventsOf('task.state_changed')
+      .filter((e) => e.taskId === r.taskIds.A)
+      .map((e) => e.data.to);
+    expect(toStates.slice(0, 4)).toEqual(['assigned', 'running', 'retry_pending', 'queued']);
+  });
+
+  it('verify throws ⇒ verifying → retry_pending, then failed via retry_pending when exhausted', async () => {
+    const r = await run({
+      issues: [[{ key: 'A' }, { key: 'C' }]],
+      verifyThrows: { A: 99 },
+      limits: { maxAttempts: 2 },
+    });
+    await r.engine.start(session());
+    expect(stateOf(r.store, r.taskIds.A)).toMatchObject({
+      state: 'failed',
+      attempt: 2,
+      stateReason: 'retries_exhausted',
+    });
+    expect(stateOf(r.store, r.taskIds.C)).toMatchObject({ state: 'accepted', attempt: 1 });
+    const toStates = r.store
+      .eventsOf('task.state_changed')
+      .filter((e) => e.taskId === r.taskIds.A)
+      .map((e) => e.data.to);
+    expect(toStates.slice(-3)).toEqual(['verifying', 'retry_pending', 'failed']);
+    const failure = r.store.eventsOf('agent.failed').find((e) => e.taskId === r.taskIds.A);
+    expect(failure).toMatchObject({ agentId: 'verifier', error: { details: { stage: 'verify' } } });
+  });
+
+  it('an exception outside the stage executors (persistence error while running) is recovered too', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]] });
+    const original = r.store.appendHistory.bind(r.store);
+    let calls = 0;
+    r.store.appendHistory = async (rec) => {
+      if (++calls === 1) throw new Error('history write failed');
+      return original(rec);
+    };
+    await r.engine.start(session());
+    expect(stateOf(r.store, r.taskIds.A)).toMatchObject({ state: 'accepted', attempt: 2 });
+    const failure = r.store.eventsOf('agent.failed').find((e) => e.taskId === r.taskIds.A);
+    expect(failure?.error?.message).toContain('history write failed');
+  });
+
+  it('a stage that throws during shutdown ends interrupted, not failed', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], repairMs: 200, repairThrows: { A: 99 } });
+    const done = r.engine.start(session());
+    await new Promise((res) => setTimeout(res, 50));
+    await r.engine.requestStop('SIGTERM');
+    await done;
+    expect(stateOf(r.store, r.taskIds.A)?.state).toBe('interrupted');
   });
 });
