@@ -1,0 +1,182 @@
+/**
+ * F75 lock across real processes: each competitor is a separate Node process with its own pid,
+ * running the TypeScript source (node --experimental-transform-types + tests/fixtures/register-ts.mjs).
+ */
+import { spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, utimesSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { SessionManager } from '../../src/runtime/SessionManager.js';
+
+const ROOT = fileURLToPath(new URL('../..', import.meta.url));
+const CHILD = fileURLToPath(new URL('../fixtures/lockChild.ts', import.meta.url));
+const REGISTER = fileURLToPath(new URL('../fixtures/register-ts.mjs', import.meta.url));
+const REPO = 'aaaaaaaaaaaa';
+
+interface ChildResult {
+  pid: number;
+  ok: boolean;
+  code?: string;
+  runId?: string;
+}
+
+function child(locksDir: string, holdMs: number, startAt: number): Promise<ChildResult> {
+  return new Promise((resolve, reject) => {
+    const p = spawn(
+      process.execPath,
+      [
+        '--experimental-transform-types',
+        '--no-warnings',
+        '--import',
+        pathToFileURL(REGISTER).href,
+        CHILD,
+        locksDir,
+        REPO,
+        String(holdMs),
+        String(startAt),
+      ],
+      { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+    );
+    let out = '';
+    let err = '';
+    p.stdout.on('data', (d: Buffer) => (out += d.toString()));
+    p.stderr.on('data', (d: Buffer) => (err += d.toString()));
+    p.on('error', reject);
+    p.on('exit', (code) => {
+      const line = out.trim().split('\n').pop();
+      if (code !== 0 || !line) return reject(new Error(`child exit ${code}: ${err || out}`));
+      resolve(JSON.parse(line) as ChildResult);
+    });
+  });
+}
+
+/** A pid that certainly belonged to a process that has exited. */
+function deadPid(): Promise<number> {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    p.on('exit', () => resolve(p.pid as number));
+  });
+}
+
+const manager = (locksDir: string) =>
+  new SessionManager({
+    store: {
+      createRun: async (s) => ({ session: s }) as never,
+      load: async () => ({ ok: false }) as never,
+      update: async () => undefined as never,
+      listRuns: async () => [] as never,
+    },
+    bus: { emit: async (e) => e as never, subscribe: () => () => undefined },
+    locksDir,
+  });
+
+describe('F75 repository lock across real processes', () => {
+  it('8 processes start at once: exactly one holds the lock, the others get RUN_LOCKED', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ng-lock-'));
+    const startAt = Date.now() + 1_500;
+    const results = await Promise.all(Array.from({ length: 8 }, () => child(dir, 1_500, startAt)));
+    const winners = results.filter((r) => r.ok);
+    expect(winners).toHaveLength(1);
+    expect(results.filter((r) => !r.ok).every((r) => r.code === 'RUN_LOCKED')).toBe(true);
+    // the winner released its own lock on exit
+    expect(existsSync(join(dir, `${REPO}.lock`))).toBe(false);
+  }, 30_000);
+
+  it('a stale lock (dead pid) is recovered by exactly one of 8 racing processes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ng-lock-'));
+    writeFileSync(
+      join(dir, `${REPO}.lock`),
+      JSON.stringify({
+        pid: await deadPid(),
+        runId: 'ng-20260101-000000-dead00',
+        createdAt: new Date().toISOString(),
+      }),
+    );
+    const startAt = Date.now() + 1_500;
+    const results = await Promise.all(Array.from({ length: 8 }, () => child(dir, 1_500, startAt)));
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(results.filter((r) => !r.ok).every((r) => r.code === 'RUN_LOCKED')).toBe(true);
+  }, 30_000);
+
+  it('sequential runs: the next process gets the lock once the holder released it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ng-lock-'));
+    const a = await child(dir, 0, 0);
+    const b = await child(dir, 0, 0);
+    expect([a.ok, b.ok]).toEqual([true, true]);
+    expect(a.runId).not.toBe(b.runId);
+  }, 30_000);
+});
+
+describe('F75 lock edge cases (single process)', () => {
+  it('a live lock is never deleted by another run; a partially written (empty, fresh) lock is not treated as stale', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ng-lock-'));
+    const path = join(dir, `${REPO}.lock`);
+    writeFileSync(
+      path,
+      JSON.stringify({ pid: process.pid, runId: 'ng-20260101-000000-live00', createdAt: '' }),
+    );
+    const r1 = await manager(dir).create({
+      repositoryId: REPO,
+      baseSha: 'a',
+      options: {} as never,
+      configHash: 'h',
+    });
+    expect(!r1.ok && r1.error.code).toBe('RUN_LOCKED');
+    expect(JSON.parse(readFileSync(path, 'utf8')).runId).toBe('ng-20260101-000000-live00');
+
+    writeFileSync(path, ''); // another process between create and write (non-link fallback)
+    const r2 = await manager(dir).create({
+      repositoryId: REPO,
+      baseSha: 'a',
+      options: {} as never,
+      configHash: 'h',
+    });
+    expect(!r2.ok && r2.error.code).toBe('RUN_LOCKED');
+    expect(readFileSync(path, 'utf8')).toBe('');
+  });
+
+  it('an unreadable lock older than the grace period is stale and replaced; release checks ownership', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ng-lock-'));
+    const path = join(dir, `${REPO}.lock`);
+    writeFileSync(path, '{"truncated');
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(path, old, old);
+    const m = manager(dir);
+    const r = await m.create({ repositoryId: REPO, baseSha: 'a', options: {} as never, configHash: 'h' });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    await m.release(REPO, 'ng-20260101-000000-other0'); // not the owner: kept
+    expect((await m.readLock(REPO))?.runId).toBe(r.value.runId);
+    await m.release(REPO, r.value.runId);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('a break guard left by a crashed process expires; a fresh one blocks breaking', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ng-lock-'));
+    const path = join(dir, `${REPO}.lock`);
+    writeFileSync(
+      path,
+      JSON.stringify({ pid: await deadPid(), runId: 'ng-20260101-000000-dead01', createdAt: '' }),
+    );
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(`${path}.break`);
+    const blocked = await manager(dir).create({
+      repositoryId: REPO,
+      baseSha: 'a',
+      options: {} as never,
+      configHash: 'h',
+    });
+    expect(!blocked.ok && blocked.error.code).toBe('RUN_LOCKED'); // a breaker is (apparently) at work
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(`${path}.break`, old, old);
+    const r = await manager(dir).create({
+      repositoryId: REPO,
+      baseSha: 'a',
+      options: {} as never,
+      configHash: 'h',
+    });
+    expect(r.ok).toBe(true);
+  });
+});
