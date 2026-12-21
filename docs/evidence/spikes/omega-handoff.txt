@@ -1,0 +1,75 @@
+# spikes/omega-handoff.ts — 2026-12-21T16:05:35Z
+# host: MINGW64_NT-10.0-26300 node v22.14.0 @future-agi/omega-core 1.9.0
+# command: node --experimental-strip-types --no-warnings spikes/omega-handoff.ts
+start scout hop=0 chain=scout run=undefined
+end scout status=handoff to=planner
+handoff scout->planner hop=0
+start planner hop=1 chain=scout>planner run=undefined
+end planner status=completed to=-
+{
+  "agentId": "planner",
+  "content": "planned 2 tasks",
+  "metadata": {
+    "contextPack": {
+      "query": "Continue this task. Handoff context: scan complete\n\nOriginal request: start",
+      "version": {
+        "id": "ctxv_7a337a22",
+        "fingerprint": "7a337a22",
+        "generatedAt": "2026-12-21T16:05:37.392Z",
+        "query": "Continue this task. Handoff context: scan complete\n\nOriginal request: start",
+        "tokenBudget": "unbounded",
+        "totalEstimatedTokens": 0,
+        "omitted": 0,
+        "refs": []
+      },
+      "generatedAt": "2026-12-21T16:05:37.392Z",
+      "totalEstimatedTokens": 0,
+      "tokenBudget": "unbounded",
+      "omitted": 0,
+      "retrieval": {
+        "entries": 0,
+        "entriesWithSignals": 0,
+        "modes": {}
+      },
+      "blocks": [],
+      "entries": []
+    },
+    "contextVersion": {
+      "id": "ctxrec_b5568051d537bf59484a",
+      "contextVersionId": "ctxv_7a337a22",
+      "fingerprint": "b5568051d537bf59484ae2de477d9aa9145de6d8c37332b39ac97e5300b701e4",
+      "source": "runtime",
+      "capturedAt": "2026-12-21T16:05:37.392Z",
+      "agentId": "planner",
+      "agentName": "Intelligence and Planning",
+      "runId": "run_a5d360d6-6b5f-47cc-9a7d-108f547075c3",
+      "traceId": "trace_e46fb05b-4841-481b-8a86-b3b8447928b0",
+      "sessionId": "session_b2401424-2617-477b-82ec-298181f4b421",
+      "totalEstimatedTokens": 0,
+      "tokenBudget": "unbounded",
+      "omitted": 0,
+      "refs": 0,
+      "blocks": 0,
+      "entries": 0,
+      "rendered": false
+    },
+    "handoffChain": [
+      "scout",
+      "planner"
+    ]
+  },
+  "keys": [
+    "id",
+    "agentId",
+    "sessionId",
+    "content",
+    "messages",
+    "toolResults",
+    "learningItems",
+    "memoriesWritten",
+    "traceId",
+    "metadata"
+  ]
+}
+model calls 2
+# exit 0
