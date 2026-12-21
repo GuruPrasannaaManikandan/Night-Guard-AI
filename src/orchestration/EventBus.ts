@@ -1,6 +1,6 @@
 /**
  * EventBus — INTEGRATION_MATRIX §7.9, pipeline per review decision D9:
- *   validate → build (eventId ULID, ts) → redact data/error (Agneay's Redactor) →
+ *   validate (runId, type, and `data` against EventDataSchemas[type], D10) → build (eventId ULID, ts) → redact data/error (Agneay's Redactor) →
  *   StateStore.appendEvent (assigns seq, persists to events.jsonl) → notify subscribers.
  * A throwing subscriber never fails the emit; its error goes to `onSubscriberError`.
  * Persistence failures are NOT swallowed: emit rejects, so callers cannot report work that was never recorded.
@@ -8,7 +8,7 @@
 import { ulid } from 'ulid';
 import type { EventBus, EventInput, ExecutionEvent } from '../contracts/events.js';
 import type { StateStore } from '../contracts/persistence.js';
-import { EventTypeSchema, RunIdSchema } from '../contracts/schemas.js';
+import { EventDataSchemas, EventTypeSchema, RunIdSchema } from '../contracts/schemas.js';
 import { NightGuardFailure, makeError } from '../core/errors.js';
 import type { Redactor } from './ports.js';
 
@@ -53,6 +53,23 @@ export class DefaultEventBus implements EventBus {
           'emit',
         ),
       );
+    }
+    const dataSchema = EventDataSchemas[input.type];
+    if (dataSchema) {
+      const parsed = dataSchema.safeParse(input.data);
+      if (!parsed.success) {
+        throw new NightGuardFailure(
+          makeError(
+            'AGENT_MESSAGE_INVALID',
+            `event ${input.type} data does not match its schema: ${parsed.error.issues
+              .map((i) => `${i.path.join('.') || '(data)'} ${i.message}`)
+              .join('; ')}`,
+            'orchestration/EventBus',
+            'emit',
+            { runId: input.runId, details: { type: input.type } },
+          ),
+        );
+      }
     }
     const draft: ExecutionEvent = {
       ...input,
