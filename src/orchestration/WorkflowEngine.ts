@@ -82,6 +82,7 @@ export class WorkflowEngine {
   private readonly assignments = new Map<TaskId, TaskAssignment[]>();
   /** Tasks left queued because their agent was unavailable (F40), with that agent. */
   private readonly waitingForAgent = new Map<TaskId, AgentId>();
+  private crashErr: NightGuardError | null = null;
   private readonly controller = new AbortController();
   private session!: MaintenanceSession;
   private stopReason: string | null = null;
@@ -136,7 +137,7 @@ export class WorkflowEngine {
   start(session: MaintenanceSession): Promise<EngineOutcome> {
     if (this.done) return this.done;
     this.session = session;
-    this.done = this.run(false);
+    this.done = this.run(false).catch((err) => this.crashed(err));
     return this.done;
   }
 
@@ -148,7 +149,7 @@ export class WorkflowEngine {
         throw new NightGuardFailure(makeError('RECOVERY_UNSAFE', 'no RecoveryService', C, 'resume'));
       await this.d.recovery.apply(record); // Deeraj: reconciles interrupted tasks through the state machine
       await this.continueRecoveredTasks(record);
-      return this.run(true);
+      return this.run(true).catch((err) => this.crashed(err));
     })();
     return this.done;
   }
@@ -219,6 +220,36 @@ export class WorkflowEngine {
       }
     }
     return from;
+  }
+
+  /**
+   * The run loop itself threw (a persistence error, a broken invariant such as the F43 guard): stop
+   * launching, cancel active work (it ends `interrupted` through the normal stop path, so nothing stays
+   * `running`), then end the session `failed`. If even that cannot be persisted, the outcome is still
+   * `failed`, never `running`, and the error is returned to the caller.
+   */
+  private async crashed(err: unknown): Promise<EngineOutcome> {
+    const error = toNightGuardError(err, 'AGENT_RUN_FAILED', C, 'run', { runId: this.d.runId });
+    if (!this.stopReason) this.stopReason = `crashed: ${error.code}`;
+    if (!this.controller.signal.aborted) this.controller.abort(new Error(`shutdown: ${error.message}`));
+    this.crashError = error;
+    try {
+      return await this.finish({ state: 'failed', reason: `crashed: ${error.code}: ${error.message}` });
+    } catch {
+      await Promise.race([
+        Promise.allSettled([...this.active.values()]),
+        sleep(this.d.shutdownGraceMs ?? SHUTDOWN_GRACE_MS),
+      ]);
+      return { state: 'failed', reason: `crashed: ${error.code}: ${error.message}` };
+    }
+  }
+
+  /** The error that ended the run, when the loop crashed. */
+  get crashError(): NightGuardError | null {
+    return this.crashErr;
+  }
+  private set crashError(e: NightGuardError | null) {
+    this.crashErr = e;
   }
 
   /** Stop launching, cancel running work (it ends `interrupted`), then finish. Idempotent. */
@@ -325,6 +356,7 @@ export class WorkflowEngine {
         return;
       }
       const task = ready.shift() as Task;
+      this.graph.assertReady(task.taskId, states); // F43: never start a task with unmet dependencies
       const firstLaunch = !this.startedIds.has(task.taskId);
       this.startedIds.add(task.taskId); // F78: counts distinct tasks, retries do not consume budget
       const p = this.runTask(task.taskId, firstLaunch)
@@ -350,7 +382,23 @@ export class WorkflowEngine {
   }
 
   // ------------------------------------------------------------------ discovery (D1)
+  /** One discovery cycle; anything it throws ends the cycle `failed` (or `interrupted`), never `running`. */
   private async discover(): Promise<boolean> {
+    try {
+      return await this.discoverCycle();
+    } catch (err) {
+      const dt = discoveryTaskIdOf(this.d.runId, Math.max(1, this.cycle));
+      const error = toNightGuardError(err, 'AGENT_RUN_FAILED', C, 'discover', {
+        runId: this.d.runId,
+        details: { thrown: true },
+      });
+      await this.d.tracker.end('scout', dt).catch(() => undefined);
+      await this.d.tracker.end('planner', dt).catch(() => undefined);
+      return this.endDiscovery(dt, 'failed', [], [], error);
+    }
+  }
+
+  private async discoverCycle(): Promise<boolean> {
     const { runId, bus, store, handoffs, limits } = this.d;
     this.cycle += 1;
     const dt = discoveryTaskIdOf(runId, this.cycle);
@@ -921,13 +969,19 @@ export class WorkflowEngine {
     await this.d.tracker
       .begin('reporter', discoveryTaskIdOf(runId, Math.max(1, this.cycle)))
       .catch(() => undefined);
-    const report = await this.d.stages.report.run(
-      {},
-      {
-        ...this.ctx(discoveryTaskIdOf(runId, Math.max(1, this.cycle)), 1, reportExec),
-        signal: AbortSignal.timeout(this.d.limits.omegaMaxRunDurationMs),
-      },
-    );
+    const report = await this.d.stages.report
+      .run(
+        {},
+        {
+          ...this.ctx(discoveryTaskIdOf(runId, Math.max(1, this.cycle)), 1, reportExec),
+          signal: AbortSignal.timeout(this.d.limits.omegaMaxRunDurationMs),
+        },
+      )
+      .catch((err: unknown): Result<never> =>
+        fail(
+          toNightGuardError(err, 'AGENT_RUN_FAILED', C, 'report.run', { runId, details: { thrown: true } }),
+        ),
+      );
     await this.d.tracker
       .end('reporter', discoveryTaskIdOf(runId, Math.max(1, this.cycle)))
       .catch(() => undefined);

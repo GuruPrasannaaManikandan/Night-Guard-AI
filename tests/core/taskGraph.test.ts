@@ -96,3 +96,15 @@ describe('TaskGraph (F45)', () => {
     expect(out.find((t) => t.taskId === P3.taskId)?.dependsOn).toEqual([]);
   });
 });
+
+describe('F43 TaskGraph.assertReady (guarded assertion)', () => {
+  it('throws ILLEGAL_STATE for unmet dependencies or a task that is not queued; passes a ready task', () => {
+    const g = new TaskGraph();
+    g.add([A, B]);
+    const s: Record<string, TaskState> = { [A.taskId]: 'running', [B.taskId]: 'queued' };
+    expect(() => g.assertReady(B.taskId, s)).toThrow(/ILLEGAL_STATE.*unmet dependencies \[t-/);
+    expect(() => g.assertReady(A.taskId, s)).toThrow(/state running/);
+    s[A.taskId] = 'accepted';
+    expect(() => g.assertReady(B.taskId, s)).not.toThrow();
+  });
+});

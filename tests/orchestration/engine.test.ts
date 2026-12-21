@@ -31,7 +31,9 @@ interface Spec {
   repairThrows?: Record<string, number>; // key → number of attempts on which the repair stage THROWS
   verifyThrows?: Record<string, number>; // key → number of attempts on which the verify stage THROWS
   unavailable?: ('verifier' | 'repair')[]; // agents marked failed before the run starts
-  discoverMs?: number; // discovery duration (fails when aborted, like the real DiscoverStage)
+  discoverMs?: number;
+  discoverThrows?: boolean;
+  reportThrows?: boolean; // discovery duration (fails when aborted, like the real DiscoverStage)
   /** RecoveryService.apply stand-in (Deeraj's service is a test fake here): mutates state via the SM. */
   recoveryApply?: (x: { store: MemoryStateStore; sm: TaskStateMachine }) => Promise<void>;
   verdicts?: Record<string, ('accepted' | 'rejected')[]>;
@@ -66,6 +68,7 @@ async function run(spec: Spec) {
     discover: {
       async run(input, ctx): Promise<Result<DiscoverOutput>> {
         if (spec.discoverMs) await new Promise((res) => setTimeout(res, spec.discoverMs));
+        if (spec.discoverThrows) throw new Error('scout crashed');
         if (ctx.signal.aborted)
           return { ok: false, error: makeError('AGENT_RUN_FAILED', 'aborted', 't', 'd') };
         const list = spec.issues[cycle++] ?? [];
@@ -205,7 +208,12 @@ async function run(spec: Spec) {
       },
     },
     publish: { run: async ({ task }) => svc.prs.createForAcceptedTask(task, {} as never) },
-    report: { run: async () => ok({ paths: ['report.md'] }) },
+    report: {
+      run: async () => {
+        if (spec.reportThrows) throw new Error('reporter crashed');
+        return ok({ paths: ['report.md'] });
+      },
+    },
   };
   const limits: ExecutionLimits = { ...DEFAULT_LIMITS, stopWhenIdle: true, ...spec.limits };
   const dispatcher = new TaskDispatcher({ runId: RUN_ID, sm, tracker, bus: h.bus });
@@ -799,5 +807,81 @@ describe('Gemini #6: discovery cut short by shutdown', () => {
     const out = await r.engine.start(session());
     expect(out.state).toBe('completed');
     expect(Object.values(r.store.states.get(RUN_ID)?.discoveries ?? {})[0]?.state).toBe('completed');
+  });
+});
+
+const ACTIVE = ['assigned', 'running', 'verifying', 'retry_pending'];
+
+describe('no task or session stays active after an exception', () => {
+  it('discovery throws ⇒ cycle failed (not running), session failed, scout/planner not left running', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], discoverThrows: true });
+    const out = await r.engine.start(session());
+    expect(out).toEqual({ state: 'failed', reason: 'initial discovery failed' });
+    const cycle = Object.values(r.store.states.get(RUN_ID)?.discoveries ?? {})[0];
+    expect(cycle?.state).toBe('failed');
+    expect(cycle?.error?.message).toMatch(/scout crashed/);
+    expect(r.store.states.get(RUN_ID)?.session.state).toBe('failed');
+    expect(r.tracker.get('scout')?.status).not.toBe('running');
+  });
+
+  it('the reporter throws ⇒ the session still ends completed and agent.failed(reporter) is recorded', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], reportThrows: true });
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('completed');
+    expect(stateOf(r.store, r.taskIds.A)?.state).toBe('accepted');
+    expect(r.store.eventsOf('agent.failed').find((e) => e.agentId === 'reporter')?.error?.message).toMatch(
+      /reporter crashed/,
+    );
+    expect(r.tracker.get('reporter')?.status).not.toBe('running');
+    expect(r.store.eventsOf('session.completed')).toHaveLength(1);
+  });
+
+  it('the run loop throws (persistence fails mid-run) ⇒ session failed, active work interrupted, nothing running', async () => {
+    const r = await run({ issues: [[{ key: 'A' }, { key: 'B' }]], repairMs: 150 });
+    const done = r.engine.start(session());
+    await new Promise((res) => setTimeout(res, 60));
+    // The loop's own state read throws once (per-task writes are covered by the F46 tests).
+    const realLoad = r.store.load.bind(r.store);
+    let broken = true;
+    r.store.load = async (id) => {
+      if (broken) {
+        broken = false;
+        throw new Error('state.json unreadable');
+      }
+      return realLoad(id);
+    };
+    const out = await done;
+    expect(out.state).toBe('failed');
+    expect(out.reason).toMatch(/^crashed: /);
+    expect(r.engine.crashError).not.toBeNull();
+    expect(r.store.states.get(RUN_ID)?.session.state).toBe('failed');
+    const stuck = Object.values(r.tasks()).filter((t) => ACTIVE.includes(t.state));
+    expect(stuck).toEqual([]);
+  });
+});
+
+describe('F43 guarded assertion: never start a task with unmet dependencies', () => {
+  it('if scheduling ever offers a blocked task, the engine refuses to start it and fails the run closed', async () => {
+    const r = await run({
+      issues: [[{ key: 'A' }, { key: 'B' }]],
+      dependsOn: { B: 'A' },
+      repairMs: 100,
+      limits: { maxConcurrentTasks: 2 },
+    });
+    // Simulate a scheduling bug: TaskGraph.ready() also returns B while A is still unfinished.
+    const graph = (r.engine as unknown as { graph: { ready: (s: Record<string, string>) => string[] } })
+      .graph;
+    const realReady = graph.ready.bind(graph);
+    graph.ready = (states) => {
+      const ids = realReady(states);
+      const b = r.taskIds.B as string;
+      return states[b] === 'queued' && !ids.includes(b) ? [...ids, b] : ids;
+    };
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('failed');
+    expect(r.engine.crashError?.code).toBe('ILLEGAL_STATE');
+    expect(r.engine.crashError?.message).toMatch(/unmet dependencies/);
+    expect(r.timeline.some((t) => t.key === 'B')).toBe(false); // B never ran
+    expect(Object.values(r.tasks()).filter((t) => ACTIVE.includes(t.state))).toEqual([]);
   });
 });
