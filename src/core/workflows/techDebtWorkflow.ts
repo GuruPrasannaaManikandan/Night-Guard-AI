@@ -42,6 +42,73 @@ function missing(tool: string, agentId: AgentId, records: ToolRecord[], ctx: Sta
   });
 }
 
+/**
+ * F40 / F78: an agent stage as an Omega durable run. `DurableRunController.submit` gives the run id before
+ * the agent runs (reported through ctx.onOmegaRun), `dispatch` runs it in this process inside the
+ * execution scope, with the shutdown signal and the per-run deadline (omega.maxRunDurationMs).
+ * Anything but `succeeded` is a stage failure. A deadline hit also emits `limit.exceeded`. A run parked
+ * for human input is not retryable: nobody answers overnight (F72).
+ */
+async function runDurableAgent(
+  runtime: OmegaRuntimeHandle,
+  agentId: 'verifier' | 'reporter',
+  prompt: string,
+  ctx: StageContext,
+  inputs: Record<string, unknown>,
+  opts: { maxRunDurationMs: number; activity?: AgentActivity | undefined },
+): Promise<{ ok: true; records: ToolRecord[] } | { ok: false; error: NightGuardError }> {
+  const started = Date.now();
+  const { value: run, records } = await withScope(
+    { runId: ctx.runId, workItemId: ctx.workItemId, executionId: ctx.executionId, inputs },
+    async () => {
+      const id = await runtime.submitDurable(agentId, prompt, {
+        metadata: { runId: ctx.runId, workItemId: ctx.workItemId, executionId: ctx.executionId, agentId },
+        signal: ctx.signal,
+        maxDurationMs: opts.maxRunDurationMs,
+      });
+      ctx.onOmegaRun?.(id);
+      await opts.activity?.started(agentId, ctx.workItemId);
+      try {
+        return await runtime.dispatchDurable(id);
+      } finally {
+        await opts.activity?.ended(agentId, ctx.workItemId);
+      }
+    },
+  );
+  if (run.status === 'succeeded') return { ok: true, records };
+  const elapsed = Date.now() - started;
+  const timedOut =
+    !ctx.signal.aborted && run.status !== 'waiting_for_input' && elapsed >= opts.maxRunDurationMs;
+  if (timedOut) {
+    await ctx.emit({
+      runId: ctx.runId,
+      type: 'limit.exceeded',
+      ...(ctx.workItemId.startsWith('t-') ? { taskId: ctx.workItemId } : {}),
+      agentId,
+      executionId: ctx.executionId,
+      status: 'failed',
+      data: { limit: 'omegaMaxRunDurationMs', value: opts.maxRunDurationMs, elapsedMs: elapsed },
+    });
+  }
+  const parked = run.status === 'waiting_for_input' || run.status === 'paused';
+  return {
+    ok: false,
+    error: makeError(
+      'AGENT_RUN_FAILED',
+      parked
+        ? `${agentId} durable run ${run.durableRunId} asked for input (${run.status}) in unattended mode`
+        : `${agentId} durable run ${run.durableRunId} ${run.status}${run.error ? `: ${run.error}` : ''}`,
+      C,
+      `${agentId}.durable`,
+      {
+        runId: ctx.runId,
+        ...(parked ? { retryable: false } : {}),
+        details: { agentId, durableRunId: run.durableRunId, status: run.status, timedOut },
+      },
+    ),
+  };
+}
+
 // ---------------------------------------------------------------- discover (scout → planner)
 export interface DiscoverOutput {
   scout: ScoutOutput;
@@ -239,20 +306,16 @@ export class VerifyStage implements StageExecutor<VerifyInputs, VerificationResu
 
   async run(input: VerifyInputs, ctx: StageContext): Promise<Result<VerificationResult>> {
     try {
-      const { value: run, records } = await withScope(
-        { runId: ctx.runId, workItemId: ctx.workItemId, executionId: ctx.executionId, inputs: { ...input } },
-        () =>
-          this.runtime.runAgent(
-            'verifier',
-            `Verify repair ${input.execution.executionId} for task ${input.execution.taskId}.`,
-            {
-              maxHandoffs: 0,
-              signal: boundedSignal(ctx.signal, this.opts.maxRunDurationMs),
-              hooks: hooksFor(this.opts.activity, ctx.workItemId),
-            },
-          ),
+      const run = await runDurableAgent(
+        this.runtime,
+        'verifier',
+        `Verify repair ${input.execution.executionId} for task ${input.execution.taskId}.`,
+        ctx,
+        { ...input },
+        this.opts,
       );
-      ctx.onOmegaRun?.(run.omegaRunId);
+      if (!run.ok) return fail(run.error);
+      const records = run.records;
       const result = lastOutput<VerificationResult>(records, 'run_verification');
       if (!result) return fail(missing('run_verification', 'verifier', records, ctx));
       if (result.taskId !== input.execution.taskId) {
@@ -313,15 +376,16 @@ export class ReportStage implements StageExecutor<Record<string, never>, ReportO
 
   async run(_input: Record<string, never>, ctx: StageContext): Promise<Result<ReportOutput>> {
     try {
-      const { records } = await withScope(
-        { runId: ctx.runId, workItemId: ctx.workItemId, executionId: ctx.executionId, inputs: {} },
-        () =>
-          this.runtime.runAgent('reporter', `Write the morning report for run ${ctx.runId}.`, {
-            maxHandoffs: 0,
-            signal: boundedSignal(ctx.signal, this.opts.maxRunDurationMs),
-            hooks: hooksFor(this.opts.activity, ctx.workItemId),
-          }),
+      const run = await runDurableAgent(
+        this.runtime,
+        'reporter',
+        `Write the morning report for run ${ctx.runId}.`,
+        ctx,
+        {},
+        this.opts,
       );
+      if (!run.ok) return fail(run.error);
+      const records = run.records;
       const rendered = lastOutput<ReportOutput>(records, 'render_report');
       if (!rendered) return fail(missing('render_report', 'reporter', records, ctx));
       return ok(rendered);
