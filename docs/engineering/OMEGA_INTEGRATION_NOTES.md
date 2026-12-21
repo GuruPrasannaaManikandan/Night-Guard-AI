@@ -43,6 +43,12 @@ The handle differs from doc 01 §4.1 on purpose. `OmegaRuntimeHandle` exposes `r
 | I8 | `maxTasksPerRun` counts **distinct** tasks started, so retries do not use up the budget. Hitting it emits `limit.exceeded` once, and the run then ends when the started tasks finish. | F78. |
 | I9 | Workflows other than `tech_debt` are recorded `skipped` in `RunState.workflows`. | They belong to other owners' modules. Nothing is faked. |
 | I10 | `GITHUB_TOKEN`, `SONAR_TOKEN` and `OMEGA_STORE_KEY` are filtered out of the Tirion sandbox `secretEnv`, even if passed in. | Tested with the real LocalSandbox. |
+| I11 | A stage that **throws** (instead of returning a failed `Result`) becomes `AGENT_RUN_FAILED` and takes the normal F46 path. Any other exception in a task's run goes through a safety net: active task → AgentFailureHandler (or `interrupted` while stopping); a task already in `retry_pending` is re-queued. | Before `b5cbfbd` such a task stayed in `running` forever. |
+| I12 | The verify stage is dispatched through TaskDispatcher after the repair→verifier handoff: verifier availability is checked and `task.assigned` emitted, without a state change (§9 has no `running → assigned`). An unavailable verifier fails the task through AgentFailureHandler (`AGENT_UNAVAILABLE` is not retryable). | F40. Never verifies or accepts without a dispatched verifier. |
+| I13 | Omega 1.9.0 assigns run ids itself (`RunInput` has no id), so `TaskAssignment.omegaRunId` is bound when the verifier's Omega run returns (`StageContext.onOmegaRun` → `TaskDispatcher.bindOmegaRun`). It is persisted in the verifier's stage output. Repair assignments have none: Tirion is an Omega subagent session (`RepairExecution.omegaSessionId`). | F40. |
+| I14 | `resume()` continues every task `RecoveryService.apply` left non-terminal (see the proposal, C15), so no `retry_pending` or `verifying` task is stranded. `rerun_verification` currently restarts the stage, because the `RepairExecution` can't be read back without `StateStore.readArtifact` (proposal C12). | Gemini review #1. |
+| I15 | A task whose repair agent is unavailable stays `queued`, gives its `maxTasksPerRun` slot back and is reported once (`task.handoff_failed`, reason `AGENT_UNAVAILABLE`) until the agent is available again. It no longer keeps an idle run alive or hot-loops. | Gemini review #2. |
+| I16 | A discovery cut short by a stop request is recorded `interrupted` (not `failed`). `providers: []` means no override (it used to crash). `src/index.ts` is the package entry for `main` / `exports`. | Gemini review #6, #5, #4. |
 
 ## 4. Interfaces that affect other developers (please confirm)
 
@@ -61,26 +67,26 @@ The handle differs from doc 01 §4.1 on purpose. `OmegaRuntimeHandle` exposes `r
 | All | Lock path `.nightguard/locks/<repositoryId>.lock` (D16), not `runs/.lock-<id>` as F75's text says | D16 recommendation applied. |
 | All | `runs/<runId>/pid.json` (JSON) instead of `runs/<runId>/pid` | It goes through `writeArtifact`, which writes JSON. |
 
-Every review-package decision D1–D18 that orchestration touches was implemented with the **recommended option**. They are still pending four-way confirmation; the sign-off table is in the review doc.
+Every review-package decision D1–D18 that orchestration touches was implemented with the **recommended option**. They are still pending four-way confirmation. The exact matrix edits, including the new items C12–C15 found while fixing review findings, are in [proposals/PR2_CONTRACT_CHANGES.md](proposals/PR2_CONTRACT_CHANGES.md) with a sign-off table. `INTEGRATION_MATRIX.md` is unchanged until the owners confirm.
 
 ## 5. Function status
 
 | ID | Implemented in | Automated tests (run) | Remaining for `verified` |
 |---|---|---|---|
 | F39 | `OmegaRuntimeFactory`, `runtime/omega.ts`, `agents/definitions.ts` | `omegaRuntime.test.ts` (real Omega; missing model; failed probe; unknown vendor) | live `NG_IT_OMEGA=1` + events file |
-| F40 | `TaskDispatcher` | `dispatchHandoff.test.ts` | live slice events |
+| F40 | `TaskDispatcher` (repair and verify stages) | `dispatchHandoff.test.ts`, `engine.test.ts`, `omegaRuntime.test.ts` (real Omega run id) | live slice events; durable-run submission (doc 01 F40 names `DurableRunController.submit` for agent stages — not used yet) |
 | F41 | `HandoffManager.send` | `dispatchHandoff.test.ts`, `omegaRuntime.test.ts` | live slice inspection |
 | F42 | `HandoffManager.handoff/ack`, engine chain | `dispatchHandoff.test.ts`, `engine.test.ts` (full chain) | live slice |
 | F43 | `WorkflowEngine` | `engine.test.ts` (timestamps, limit 2, dependency order) | — (unit evidence suffices per spec) |
 | F44 | `AgentStatusTracker` + Omega hooks | `agentStatus.test.ts`, `endToEnd.int.test.ts` | `nightguard status` (Agneay CLI) |
 | F45 | `TaskGraph` + engine | `taskGraph.test.ts`, `engine.test.ts` | — |
-| F46 | `AgentFailureHandler` + engine | `dispatchHandoff.test.ts`, `engine.test.ts`, `endToEnd.int.test.ts` | live: kill Tirion mid-run; Deeraj's real RetryPolicy |
+| F46 | `AgentFailureHandler` + engine (incl. throwing stages) | `dispatchHandoff.test.ts`, `engine.test.ts`, `endToEnd.int.test.ts` | live: kill Tirion mid-run; Deeraj's real RetryPolicy |
 | F72 | `WorkflowEngine` loop + rediscovery | `engine.test.ts` | live 30-min rehearsal, then the 6-hour run |
 | F73 | `Scheduler` | `runtime.test.ts` | — |
 | F74 | `Detach` | `detach.int.test.ts` (real detached process) | manual: close terminal, `status` from a new shell |
 | F75 | `SessionManager` | `runtime.test.ts` | — |
 | F76 | `Heartbeat`, `StatusProvider` | `runtime.test.ts` | compare with real `state.json` |
-| F77 | `ShutdownController` + engine + subagent cancel | `runtime.test.ts`, `engine.test.ts`, `endToEnd.int.test.ts` (real supervisor) | `resume` with Deeraj's RecoveryService |
+| F77 | `ShutdownController` + engine + subagent cancel; `resume` | `runtime.test.ts`, `engine.test.ts` (incl. resume with a fake RecoveryService), `endToEnd.int.test.ts` (real supervisor) | `resume` with Deeraj's real RecoveryService; `rerun_verification` needs proposal C12 |
 | F78 | `resolveLimits`, engine, RepairStage | `runtime.test.ts`, `engine.test.ts`, `endToEnd.int.test.ts` (real supervisor timeout) | live Tirion timeout |
 
 Test fakes for other owners' services live only under `tests/fakes/` and never ship. No production adapter for persistence, retry policy or task registry exists in `src/`.
