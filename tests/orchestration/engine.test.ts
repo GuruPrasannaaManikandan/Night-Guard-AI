@@ -18,7 +18,7 @@ import { TaskDispatcher } from '../../src/orchestration/TaskDispatcher.js';
 import { WorkflowEngine } from '../../src/orchestration/WorkflowEngine.js';
 import type { EngineStages } from '../../src/orchestration/WorkflowEngine.js';
 import { DEFAULT_LIMITS } from '../../src/runtime/limits.js';
-import { discoveryTaskIdOf } from '../../src/contracts/ids.js';
+import { discoveryTaskIdOf, executionIdOf } from '../../src/contracts/ids.js';
 import type { RecoveryRecord } from '../../src/contracts/persistence.js';
 import { RUN_ID, harness, session } from '../fakes/fixtures.js';
 import { BASE_SHA, REPO_ID, fakeServices, issue, memoryRegistry, retryPolicy } from '../fakes/services.js';
@@ -50,7 +50,9 @@ interface Spec {
   unavailable?: ('verifier' | 'repair')[]; // agents marked failed before the run starts
   discoverMs?: number;
   verifyMs?: number;
-  repairIgnoresAbortMs?: number; // the repair stage keeps running this long, ignoring the abort signal
+  repairIgnoresAbortMs?: number;
+  /** Faults in the real HandoffManager for repair → verifier of one task, on its first `times` attempts. */
+  handoffFault?: { key: string; kind: 'reject' | 'persist'; times: number }; // the repair stage keeps running this long, ignoring the abort signal
   discoverThrows?: boolean;
   reportThrows?: boolean; // discovery duration (fails when aborted, like the real DiscoverStage)
   /** RecoveryService.apply stand-in (Deeraj's service is a test fake here): mutates state via the SM. */
@@ -255,6 +257,35 @@ async function run(spec: Spec) {
   };
   const limits: ExecutionLimits = { ...DEFAULT_LIMITS, stopWhenIdle: true, ...spec.limits };
   const dispatcher = new TaskDispatcher({ runId: RUN_ID, sm, tracker, bus: h.bus });
+  function faulty(m: HandoffManager): HandoffManager {
+    const f = spec.handoffFault;
+    if (!f) return m;
+    let hits = 0;
+    const isTarget = (msg: { taskId: string; from: string; to: string }) =>
+      msg.taskId === taskIds[f.key] && msg.from === 'repair' && msg.to === 'verifier' && hits < f.times;
+    const send = m.send.bind(m);
+    const handoff = m.handoff.bind(m);
+    m.send = (async (msg: Parameters<HandoffManager['send']>[0]) => {
+      if (f.kind === 'reject' && isTarget(msg)) {
+        hits++;
+        return send({ ...msg, correlationId: 'x-never-opened' }); // receiver rejects: unknown correlationId
+      }
+      return send(msg);
+    }) as HandoffManager['send'];
+    m.handoff = (async (out: Parameters<HandoffManager['handoff']>[0], via?: 'omega' | 'host') => {
+      if (f.kind === 'persist' && isTarget(out)) {
+        hits++;
+        h.store.failArtifact = true; // the stage-output write fails
+        try {
+          return await handoff(out, via);
+        } finally {
+          h.store.failArtifact = false;
+        }
+      }
+      return handoff(out, via);
+    }) as HandoffManager['handoff'];
+    return m;
+  }
   engine = new WorkflowEngine({
     runId: RUN_ID,
     limits,
@@ -263,7 +294,7 @@ async function run(spec: Spec) {
     sm,
     tracker,
     dispatcher,
-    handoffs: new HandoffManager({ runId: RUN_ID, bus: h.bus, store: h.store }),
+    handoffs: faulty(new HandoffManager({ runId: RUN_ID, bus: h.bus, store: h.store })),
     failures: new AgentFailureHandler({ runId: RUN_ID, sm, retry: retryPolicy, bus: h.bus }),
     registry: memoryRegistry(h.store),
     ...(spec.recoveryApply
@@ -984,5 +1015,75 @@ describe('F77: a stage that ignores the abort signal past the shutdown grace', (
     await new Promise((res) => setTimeout(res, 800)); // the abandoned stage returns now
     expect(stateOf(r.store, r.taskIds.A)?.state).toBe('interrupted');
     expect(r.store.states.get(RUN_ID)?.session.state).toBe('stopped');
+  });
+});
+
+describe('F41 / F42: repair → verifier handoff in the engine', () => {
+  const repairToVerifier = (r: Awaited<ReturnType<typeof run>>, key: string) =>
+    r.store.eventsOf('agent.message').filter((e) => e.taskId === r.taskIds[key] && e.data.from === 'repair');
+
+  it('success: messages keep the taskId, correlationId = repair executionId, receiver acks under the verify executionId', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]] });
+    await r.engine.start(session());
+    const id = r.taskIds.A as string;
+    expect(stateOf(r.store, id)?.state).toBe('accepted');
+    const [msg] = repairToVerifier(r, 'A');
+    expect(msg).toMatchObject({ taskId: id, executionId: executionIdOf(id, 1, 'repair') });
+    expect(
+      r.store
+        .eventsOf('task.handoff')
+        .filter((e) => e.taskId === id)
+        .map((e) => [e.data.from, e.data.to]),
+    ).toContainEqual(['repair', 'verifier']);
+    const ack = r.store
+      .eventsOf('agent.message')
+      .find((e) => e.taskId === id && e.data.type === 'ack' && e.data.from === 'verifier');
+    expect(ack?.executionId).toBe(executionIdOf(id, 1, 'verify'));
+  });
+
+  it('receiver rejects (unknown correlationId) ⇒ AGENT_MESSAGE_INVALID, verifier never runs, never accepted, no PR', async () => {
+    const r = await run({
+      issues: [[{ key: 'A' }, { key: 'B' }]],
+      handoffFault: { key: 'A', kind: 'reject', times: 9 },
+    });
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('completed');
+    const id = r.taskIds.A as string;
+    expect(r.store.eventsOf('agent.message_rejected').some((e) => e.taskId === id)).toBe(true);
+    expect(stateOf(r.store, id)).toMatchObject({ state: 'failed', stateReason: 'AGENT_MESSAGE_INVALID' });
+    const visited = r.store
+      .eventsOf('task.state_changed')
+      .filter((e) => e.taskId === id)
+      .map((e) => e.data.to);
+    expect(visited).not.toContain('verifying');
+    expect(visited).not.toContain('accepted');
+    expect(r.verifyCalls.get('A') ?? 0).toBe(0);
+    expect(r.store.eventsOf('pr.created').some((e) => e.taskId === id)).toBe(false);
+    expect(stateOf(r.store, r.taskIds.B)?.state).toBe('accepted'); // other task untouched
+  });
+
+  it('persistence fails during the handoff ⇒ HANDOFF_FAILED, task retried (not verified on the failed attempt), then accepted', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], handoffFault: { key: 'A', kind: 'persist', times: 1 } });
+    await r.engine.start(session());
+    const id = r.taskIds.A as string;
+    expect(r.store.eventsOf('task.handoff_failed').find((e) => e.taskId === id)?.error?.code).toBe(
+      'HANDOFF_FAILED',
+    );
+    expect(stateOf(r.store, id)).toMatchObject({ state: 'accepted', attempt: 2 });
+    expect(r.verifyCalls.get('A')).toBe(1); // only the second attempt reached the verifier
+    const verifying = r.store
+      .eventsOf('task.state_changed')
+      .filter((e) => e.taskId === id && e.data.to === 'verifying')
+      .map((e) => e.executionId);
+    expect(verifying).toEqual([executionIdOf(id, 2, 'verify')]);
+  });
+
+  it('persistence fails on every attempt ⇒ failed(retries_exhausted), never accepted, no PR', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], handoffFault: { key: 'A', kind: 'persist', times: 9 } });
+    await r.engine.start(session());
+    const id = r.taskIds.A as string;
+    expect(stateOf(r.store, id)).toMatchObject({ state: 'failed', stateReason: 'retries_exhausted' });
+    expect(r.verifyCalls.get('A') ?? 0).toBe(0);
+    expect(r.store.eventsOf('pr.created')).toHaveLength(0);
   });
 });
