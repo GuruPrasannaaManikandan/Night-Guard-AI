@@ -5,3 +5,4 @@ runs
 .nightguard
 pnpm-lock.yaml
 docs
+README.md
