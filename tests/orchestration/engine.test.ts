@@ -28,6 +28,7 @@ interface Spec {
   repairFails?: Record<string, number>; // key → number of failing attempts (retryable)
   repairThrows?: Record<string, number>; // key → number of attempts on which the repair stage THROWS
   verifyThrows?: Record<string, number>; // key → number of attempts on which the verify stage THROWS
+  unavailable?: ('verifier' | 'repair')[]; // agents marked failed before the run starts
   verdicts?: Record<string, ('accepted' | 'rejected')[]>;
   limits?: Partial<ExecutionLimits>;
   dependsOn?: Record<string, string>; // key → prerequisite key (requiredState accepted)
@@ -40,6 +41,9 @@ async function run(spec: Spec) {
   await tracker.register(['scout', 'planner', 'repair', 'verifier', 'reporter']);
   for (const a of ['scout', 'planner', 'repair', 'verifier', 'reporter'] as const)
     await tracker.set(a, 'idle');
+  for (const a of spec.unavailable ?? []) {
+    await tracker.set(a, 'failed', { error: makeError('OMEGA_INIT_FAILED', `${a} down`, 'test', 'init') });
+  }
   let engine: WorkflowEngine | null = null;
   const sm = new TaskStateMachine({
     store: h.store,
@@ -179,6 +183,7 @@ async function run(spec: Spec) {
         const n = verifyCalls.get(key) ?? 0;
         verifyCalls.set(key, n + 1);
         if (n < (spec.verifyThrows?.[key] ?? 0)) throw new Error(`verify stage crashed for ${key}`);
+        ctx.onOmegaRun?.(`omega-run-${key}-${n + 1}`);
         const decision = spec.verdicts?.[key]?.[n] ?? 'accepted';
         return ok({
           taskId: execution.taskId,
@@ -195,6 +200,7 @@ async function run(spec: Spec) {
     report: { run: async () => ok({ paths: ['report.md'] }) },
   };
   const limits: ExecutionLimits = { ...DEFAULT_LIMITS, stopWhenIdle: true, ...spec.limits };
+  const dispatcher = new TaskDispatcher({ runId: RUN_ID, sm, tracker, bus: h.bus });
   engine = new WorkflowEngine({
     runId: RUN_ID,
     limits,
@@ -202,7 +208,7 @@ async function run(spec: Spec) {
     bus: h.bus,
     sm,
     tracker,
-    dispatcher: new TaskDispatcher({ runId: RUN_ID, sm, tracker, bus: h.bus }),
+    dispatcher,
     handoffs: new HandoffManager({ runId: RUN_ID, bus: h.bus, store: h.store }),
     failures: new AgentFailureHandler({ runId: RUN_ID, sm, retry: retryPolicy, bus: h.bus }),
     registry: memoryRegistry(h.store),
@@ -211,7 +217,17 @@ async function run(spec: Spec) {
     tickMs: 20,
     shutdownGraceMs: 2_000,
   });
-  return { ...h, engine, timeline, taskIds, svc, tasks: () => h.store.states.get(RUN_ID)?.tasks ?? {} };
+  return {
+    ...h,
+    engine,
+    timeline,
+    taskIds,
+    svc,
+    dispatcher,
+    tracker,
+    verifyCalls,
+    tasks: () => h.store.states.get(RUN_ID)?.tasks ?? {},
+  };
 }
 
 const stateOf = (store: MemoryStateStore, id: string | undefined) =>
@@ -491,5 +507,109 @@ describe('F46 regression: a stage that THROWS never leaves its task stuck', () =
     await r.engine.requestStop('SIGTERM');
     await done;
     expect(stateOf(r.store, r.taskIds.A)?.state).toBe('interrupted');
+  });
+});
+
+describe('F40 verify stage goes through TaskDispatcher', () => {
+  it('success: repair and verifier assignments with task.assigned each; omegaRunId bound and persisted', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]] });
+    await r.engine.start(session());
+    const id = r.taskIds.A as string;
+    expect(stateOf(r.store, id)).toMatchObject({ state: 'accepted', attempt: 1 });
+    const assigned = r.store.eventsOf('task.assigned').filter((e) => e.taskId === id);
+    expect(assigned.map((e) => [e.agentId, e.data.stage])).toEqual([
+      ['repair', 'repair'],
+      ['verifier', 'verify'],
+    ]);
+    const [repairA, verifyA] = r.engine.assignmentsOf(id);
+    expect(repairA).toMatchObject({ agentId: 'repair', stage: 'repair' });
+    expect(repairA?.omegaRunId).toBeUndefined(); // Tirion runs as an Omega subagent session, not an agent run
+    expect(verifyA).toMatchObject({
+      agentId: 'verifier',
+      role: 'Verification',
+      stage: 'verify',
+      executionId: `x-${id}-1-verify`,
+      omegaRunId: 'omega-run-A-1',
+    });
+    // persisted with the verifier's stage output (stage-outputs/<executionId>.json)
+    expect(r.store.artifacts.get(`runs/${RUN_ID}/stage-outputs/x-${id}-1-verify.json`)).toMatchObject({
+      from: 'verifier',
+      to: 'reporter',
+      payload: { omegaRunId: 'omega-run-A-1' },
+    });
+    // order: verifier assigned after the repair→verifier handoff and before running → verifying
+    const order = r.store.events
+      .filter((e) => e.taskId === id)
+      .map((e) => (e.type === 'task.state_changed' ? `state:${String(e.data.to)}` : e.type))
+      .filter((t) => ['task.assigned', 'task.handoff', 'state:verifying'].includes(t));
+    expect(order).toEqual([
+      'task.handoff', // planner → repair
+      'task.assigned', // repair
+      'task.handoff', // repair → verifier
+      'task.assigned', // verifier
+      'state:verifying',
+      'task.handoff', // verifier → reporter
+    ]);
+  });
+
+  it('a retried task is dispatched to the verifier again with a new execution id and Omega run', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], verdicts: { A: ['rejected', 'accepted'] } });
+    await r.engine.start(session());
+    const id = r.taskIds.A as string;
+    const verifies = r.engine.assignmentsOf(id).filter((a) => a.stage === 'verify');
+    expect(verifies.map((a) => [a.executionId, a.omegaRunId])).toEqual([
+      [`x-${id}-1-verify`, 'omega-run-A-1'],
+      [`x-${id}-2-verify`, 'omega-run-A-2'],
+    ]);
+  });
+
+  it('unavailable verifier: verify stage never runs, task fails (AGENT_UNAVAILABLE), no PR, nothing stuck', async () => {
+    const r = await run({ issues: [[{ key: 'A' }, { key: 'B' }]], unavailable: ['verifier'] });
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('completed');
+    expect(r.verifyCalls.size).toBe(0);
+    for (const key of ['A', 'B']) {
+      const id = r.taskIds[key] as string;
+      expect(stateOf(r.store, id)).toMatchObject({ state: 'failed', stateReason: 'AGENT_UNAVAILABLE' });
+      expect(
+        r.store
+          .eventsOf('task.assigned')
+          .filter((e) => e.taskId === id)
+          .map((e) => e.agentId),
+      ).toEqual(['repair']);
+      expect(r.store.eventsOf('agent.failed').find((e) => e.taskId === id)).toMatchObject({
+        agentId: 'verifier',
+        error: { code: 'AGENT_UNAVAILABLE' },
+        data: { stage: 'verify' },
+      });
+    }
+    expect(r.svc.calls.some((c) => c.startsWith('pr:'))).toBe(false);
+    expect(r.timeline).toHaveLength(2); // repairs ran once each; no retry for a non-retryable error
+  });
+
+  it('dispatch failure (the dispatcher throws once): task is retried and accepted, other task unaffected', async () => {
+    const r = await run({ issues: [[{ key: 'A' }, { key: 'C' }]], limits: { maxConcurrentTasks: 1 } });
+    const original = r.dispatcher.dispatch.bind(r.dispatcher);
+    let thrown = false;
+    r.dispatcher.dispatch = async (t, stage) => {
+      if (stage === 'verify' && t.issueId === 'sonar:A' && !thrown) {
+        thrown = true;
+        throw new Error('dispatch exploded');
+      }
+      return original(t, stage);
+    };
+    await r.engine.start(session());
+    const a = r.taskIds.A as string;
+    expect(stateOf(r.store, a)).toMatchObject({ state: 'accepted', attempt: 2 });
+    expect(stateOf(r.store, r.taskIds.C)).toMatchObject({ state: 'accepted', attempt: 1 });
+    expect(r.store.eventsOf('agent.failed').find((e) => e.taskId === a)?.error?.message).toContain(
+      'dispatch exploded',
+    );
+    expect(
+      r.engine
+        .assignmentsOf(a)
+        .filter((x) => x.stage === 'verify')
+        .map((x) => x.executionId),
+    ).toEqual([`x-${a}-2-verify`]);
   });
 });

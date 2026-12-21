@@ -239,7 +239,7 @@ export class VerifyStage implements StageExecutor<VerifyInputs, VerificationResu
 
   async run(input: VerifyInputs, ctx: StageContext): Promise<Result<VerificationResult>> {
     try {
-      const { records } = await withScope(
+      const { value: run, records } = await withScope(
         { runId: ctx.runId, workItemId: ctx.workItemId, executionId: ctx.executionId, inputs: { ...input } },
         () =>
           this.runtime.runAgent(
@@ -252,6 +252,7 @@ export class VerifyStage implements StageExecutor<VerifyInputs, VerificationResu
             },
           ),
       );
+      ctx.onOmegaRun?.(run.omegaRunId);
       const result = lastOutput<VerificationResult>(records, 'run_verification');
       if (!result) return fail(missing('run_verification', 'verifier', records, ctx));
       if (result.taskId !== input.execution.taskId) {

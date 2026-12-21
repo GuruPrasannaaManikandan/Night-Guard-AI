@@ -36,7 +36,7 @@ import type { AgentFailureHandler } from './AgentFailureHandler.js';
 import type { AgentStatusTracker } from './AgentStatusTracker.js';
 import type { HandoffManager, HandoffRecord } from './HandoffManager.js';
 import type { RecoveryService, TaskRegistry } from './ports.js';
-import type { TaskDispatcher } from './TaskDispatcher.js';
+import type { TaskAssignment, TaskDispatcher } from './TaskDispatcher.js';
 
 const C = 'orchestration/WorkflowEngine';
 const TICK_MS = 5_000;
@@ -79,6 +79,7 @@ export class WorkflowEngine {
   private readonly active = new Map<TaskId, Promise<void>>();
   private readonly retryTimers = new Map<TaskId, NodeJS.Timeout>();
   private readonly lastHandoff = new Map<string, HandoffRecord>();
+  private readonly assignments = new Map<TaskId, TaskAssignment[]>();
   private readonly controller = new AbortController();
   private session!: MaintenanceSession;
   private stopReason: string | null = null;
@@ -102,6 +103,16 @@ export class WorkflowEngine {
   }
   get signal(): AbortSignal {
     return this.controller.signal;
+  }
+
+  /** F40: every assignment made for a task in this run (repair, verify), with omegaRunId once known. */
+  assignmentsOf(taskId: TaskId): readonly TaskAssignment[] {
+    return this.assignments.get(taskId) ?? [];
+  }
+
+  private recordAssignment(a: TaskAssignment): void {
+    const list = (this.assignments.get(a.taskId) ?? []).filter((x) => x.executionId !== a.executionId);
+    this.assignments.set(a.taskId, [...list, a]);
   }
 
   /** D7: a failed checkpoint pauses dispatch until a checkpoint succeeds again. */
@@ -437,6 +448,7 @@ export class WorkflowEngine {
       });
       return; // stays queued (F40); retried on a later tick
     }
+    this.recordAssignment(assigned.value);
     const repairExec = assigned.value.executionId;
     task = await sm.transition(runId, taskId, 'running', { stage: 'repair', executionId: repairExec });
     await bus.emit({
@@ -514,13 +526,31 @@ export class WorkflowEngine {
     const ho = out.ok ? await handoffs.handoff(out.value, 'host') : out;
     if (!ho.ok) return this.failed(task, ho.error, 'repair', repairExec);
 
-    // ---- verify
-    const verifyExec = executionIdOf(taskId, task.attempt, 'verify');
+    // ---- verify: F40 — the verifier is dispatched (availability checked, task.assigned) before verifying.
+    const verifierAssigned = await this.d.dispatcher.dispatch(await this.task(taskId), 'verify');
+    if (!verifierAssigned.ok) {
+      return this.failed(
+        task,
+        verifierAssigned.error,
+        'verify',
+        executionIdOf(taskId, task.attempt, 'verify'),
+      );
+    }
+    let verifyAssignment = verifierAssigned.value;
+    this.recordAssignment(verifyAssignment);
+    const verifyExec = verifyAssignment.executionId;
     task = await sm.transition(runId, taskId, 'verifying', { stage: 'verify', executionId: verifyExec });
     await handoffs.ack(ho.value, runId, verifyExec);
     await tracker.begin('verifier', taskId);
+    const verifyCtx: StageContext = {
+      ...this.ctx(taskId, task.attempt, verifyExec),
+      onOmegaRun: (omegaRunId) => {
+        verifyAssignment = this.d.dispatcher.bindOmegaRun(verifyAssignment, omegaRunId);
+        this.recordAssignment(verifyAssignment);
+      },
+    };
     const verified = await this.runStage('verify', taskId, () =>
-      this.d.stages.verify.run({ execution, plan, workspace }, this.ctx(taskId, task.attempt, verifyExec)),
+      this.d.stages.verify.run({ execution, plan, workspace }, verifyCtx),
     ).finally(() => tracker.end('verifier', taskId));
     if (this.stopReason) return this.interrupt(taskId, 'verify');
     if (!verified.ok) return this.failed(task, verified.error, 'verify', verifyExec);
@@ -537,7 +567,7 @@ export class WorkflowEngine {
       endedAt: new Date(this.now()).toISOString(),
       verification: { decision: result.decision, reasons: result.reasons },
     });
-    await this.toReporter(taskId, verifyExec, result);
+    await this.toReporter(taskId, verifyExec, result, verifyAssignment.omegaRunId);
 
     if (result.decision === 'rejected') {
       task = await sm.transition(runId, taskId, 'rejected', {
@@ -676,7 +706,12 @@ export class WorkflowEngine {
     }
   }
 
-  private async toReporter(taskId: TaskId, verifyExec: string, result: VerificationResult): Promise<void> {
+  private async toReporter(
+    taskId: TaskId,
+    verifyExec: string,
+    result: VerificationResult,
+    omegaRunId?: string,
+  ): Promise<void> {
     const msg = await this.d.handoffs.send({
       runId: this.d.runId,
       taskId,
@@ -684,7 +719,12 @@ export class WorkflowEngine {
       from: 'verifier',
       to: 'reporter',
       type: 'stage_output',
-      payload: { decision: result.decision, reasons: result.reasons, executionId: result.executionId },
+      payload: {
+        decision: result.decision,
+        reasons: result.reasons,
+        executionId: result.executionId,
+        ...(omegaRunId ? { omegaRunId } : {}), // persisted with the stage output (F40)
+      },
     });
     if (msg.ok) await this.d.handoffs.handoff(msg.value, 'host');
   }

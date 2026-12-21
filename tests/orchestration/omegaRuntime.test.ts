@@ -217,6 +217,50 @@ describe('Verifier through Omega: decision is computed in code', () => {
     await runtime.dispose();
   });
 
+  it('reports the real Omega run id through ctx.onOmegaRun (F40 omegaRunId)', async () => {
+    const { bus, services, cfg } = await setup();
+    const runtime = buildOmega(cfg, LLM_AGENT_DEFINITIONS, buildToolset(services));
+    const p = services.planner.plan({
+      runId: RUN_ID,
+      repositoryId: REPO_ID,
+      baseSha: BASE_SHA,
+      discoveryTaskId: discoveryTaskIdOf(RUN_ID, 1),
+      issue: issue('A'),
+      risk: services.risk.assess(issue('A'), {} as never),
+      prioritised: { issueId: 'sonar:A', score: 1, rank: 1, rationale: '', queue: 'executable' },
+      scan: {} as never,
+      maxAttempts: 2,
+    });
+    if (!p.ok) throw new Error('plan failed');
+    const id = p.value.task.taskId;
+    const ids: string[] = [];
+    const ctx = {
+      ...ctxFor(id, executionIdOf(id, 1, 'verify'), bus),
+      onOmegaRun: (x: string) => void ids.push(x),
+    };
+    const r = await new VerifyStage(runtime, { maxRunDurationMs: 30_000 }).run(
+      {
+        execution: {
+          executionId: executionIdOf(id, 1, 'repair'),
+          taskId: id,
+          runId: RUN_ID,
+          attempt: 1,
+          promptId: 'p',
+          status: 'succeeded',
+          startedAt: new Date().toISOString(),
+        },
+        plan: p.value.plan,
+        workspace: { path: '/w', branch: 'b', baseSha: BASE_SHA, createdAt: new Date().toISOString() },
+      },
+      ctx,
+    );
+    expect(r.ok).toBe(true);
+    expect(ids).toHaveLength(1);
+    expect(typeof ids[0]).toBe('string');
+    expect((ids[0] ?? '').length).toBeGreaterThan(0);
+    await runtime.dispose();
+  });
+
   it('tool calls outside an execution scope never crash and record nothing', async () => {
     const { services } = await setup();
     const tools = buildToolset(services);

@@ -15,6 +15,8 @@ export interface StageContext {
   executionId: string;
   signal: AbortSignal;
   emit: EventBus['emit'];
+  /** Called with Omega's run id when an agent stage's Omega run returns (F40 TaskAssignment.omegaRunId). */
+  onOmegaRun?: (omegaRunId: string) => void;
 }
 
 export interface StageExecutor<I, O> {

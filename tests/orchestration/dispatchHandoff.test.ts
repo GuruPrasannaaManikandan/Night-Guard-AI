@@ -57,6 +57,94 @@ describe('F40 TaskDispatcher', () => {
   });
 });
 
+describe('F40 TaskDispatcher — verify stage', () => {
+  async function ready(t = task('V', { state: 'running' })) {
+    const h = await setup([t]);
+    await h.tracker.register(['verifier']);
+    await h.tracker.set('verifier', 'idle');
+    return { ...h, t };
+  }
+
+  it('dispatches the verifier for a running task: task.assigned, no state change, omegaRunId bound later', async () => {
+    const { dispatcher, store, t } = await ready();
+    const r = await dispatcher.dispatch(t, 'verify');
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.value).toMatchObject({
+      agentId: 'verifier',
+      role: 'Verification',
+      stage: 'verify',
+      executionId: executionIdOf(t.taskId, 1, 'verify'),
+    });
+    expect(r.value.omegaRunId).toBeUndefined();
+    expect(store.states.get(RUN_ID)?.tasks[t.taskId]?.state).toBe('running');
+    expect(store.eventsOf('task.state_changed')).toHaveLength(0);
+    expect(store.eventsOf('task.assigned')[0]).toMatchObject({
+      agentId: 'verifier',
+      taskId: t.taskId,
+      data: { stage: 'verify', role: 'Verification' },
+    });
+    const bound = dispatcher.bindOmegaRun(r.value, 'run_123');
+    expect(bound.omegaRunId).toBe('run_123');
+    expect(r.value.omegaRunId).toBeUndefined(); // the original assignment is not mutated
+    expect(dispatcher.bindOmegaRun(r.value, '').omegaRunId).toBeUndefined();
+  });
+
+  it('unavailable verifier (unregistered, failed, stale) ⇒ AGENT_UNAVAILABLE, no event, state unchanged', async () => {
+    const t = task('V', { state: 'running' });
+    const h = await setup([t]);
+    let r = await h.dispatcher.dispatch(t, 'verify');
+    expect(!r.ok && r.error.code).toBe('AGENT_UNAVAILABLE');
+    await h.tracker.register(['verifier']);
+    await h.tracker.set('verifier', 'failed', { error: makeError('OMEGA_INIT_FAILED', 'x', 'y', 'z') });
+    r = await h.dispatcher.dispatch(t, 'verify');
+    expect(!r.ok && r.error.code).toBe('AGENT_UNAVAILABLE');
+    expect(!r.ok && r.error.details).toMatchObject({
+      agentId: 'verifier',
+      status: 'failed',
+      stage: 'verify',
+    });
+
+    let now = new Date('2026-12-22T01:00:00.000Z');
+    const stale = await setup([t]);
+    const tracker = new AgentStatusTracker({
+      runId: RUN_ID,
+      store: stale.store,
+      bus: stale.bus,
+      staleAfterMs: 60_000,
+      now: () => now,
+    });
+    await tracker.register(['verifier']);
+    await tracker.set('verifier', 'idle');
+    now = new Date(now.getTime() + 61_000);
+    const d = new TaskDispatcher({ runId: RUN_ID, sm: stale.sm, tracker, bus: stale.bus });
+    const s = await d.dispatch(t, 'verify');
+    expect(!s.ok && s.error.details).toMatchObject({ status: 'stale' });
+
+    for (const st of [h.store, stale.store]) {
+      expect(st.eventsOf('task.assigned')).toHaveLength(0);
+      expect(st.states.get(RUN_ID)?.tasks[t.taskId]?.state).toBe('running');
+    }
+  });
+
+  it('dispatch in the wrong state ⇒ ILLEGAL_STATE, nothing emitted or changed', async () => {
+    const cases = [
+      { t: task('Q'), stage: 'verify' as const }, // verify before repair
+      { t: task('W', { state: 'verifying' }), stage: 'verify' as const }, // already verifying
+      { t: task('R', { state: 'running' }), stage: 'repair' as const }, // repair while running
+    ];
+    for (const c of cases) {
+      const h = await ready(c.t);
+      await h.tracker.register(['repair']);
+      await h.tracker.set('repair', 'idle');
+      const r = await h.dispatcher.dispatch(c.t, c.stage);
+      expect(!r.ok && r.error.code).toBe('ILLEGAL_STATE');
+      expect(h.store.eventsOf('task.assigned')).toHaveLength(0);
+      expect(h.store.states.get(RUN_ID)?.tasks[c.t.taskId]?.state).toBe(c.t.state);
+    }
+  });
+});
+
 describe('F41 / F42 HandoffManager', () => {
   const dt = discoveryTaskIdOf(RUN_ID, 1);
   const exec = executionIdOf(dt, 1, 'discover');
