@@ -483,11 +483,17 @@ export class WorkflowEngine {
       ranks.set(task.taskId, i);
       return { ...task, discoveryTaskId: dt, maxAttempts: Math.min(task.maxAttempts, limits.maxAttempts) };
     });
+    // A rediscovered issue has the same (deterministic) taskId as the task already in the run: list it once,
+    // as the candidate, or a still-active task would be registered and linked twice in this cycle.
+    const candidateIds = new Set(candidates.map((c) => c.taskId));
     const withDeps = TaskGraph.withSameFileDependencies(
-      [...Object.values(state.tasks).filter((t) => !isTerminal(t.state)), ...candidates],
+      [
+        ...Object.values(state.tasks).filter((t) => !isTerminal(t.state) && !candidateIds.has(t.taskId)),
+        ...candidates,
+      ],
       plans,
       (id) => ranks.get(id) ?? 0,
-    ).filter((t) => candidates.some((c) => c.taskId === t.taskId));
+    ).filter((t) => candidateIds.has(t.taskId));
 
     const created: TaskId[] = [];
     const linked: TaskId[] = [];

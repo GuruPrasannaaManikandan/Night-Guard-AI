@@ -471,6 +471,28 @@ describe('F72 / F78 loop and limits', () => {
     expect(stateOf(r.store, r.taskIds.B)?.state).toBe('accepted');
   });
 
+  it('rediscovering an issue whose task is still running links it once, not twice (regression)', async () => {
+    const r = await run({
+      issues: [[{ key: 'A' }], [{ key: 'A' }, { key: 'B' }]],
+      repairMs: 400, // A is still running when the second cycle starts
+      limits: {
+        stopWhenIdle: false,
+        rediscoverEveryMinutes: 1 / 600,
+        maxDurationMinutes: 1,
+        maxConcurrentTasks: 2,
+      },
+    });
+    const s = session();
+    s.startedAt = new Date(Date.now() - 60_000 + 1_200).toISOString();
+    await r.engine.start(s);
+    const cycles = Object.values(r.store.states.get(RUN_ID)?.discoveries ?? {});
+    const second = cycles[1];
+    expect(second?.createdTaskIds).toEqual([r.taskIds.B]);
+    expect(second?.linkedTaskIds).toEqual([r.taskIds.A]); // was [A, A] when A was still active
+    const linkedCounts = r.store.eventsOf('discovery.completed').map((e) => e.data.linked as number);
+    expect(linkedCounts[1]).toBe(1);
+  });
+
   it('requestStop interrupts active work, flushes, checkpoints shutdown and emits session.stopped', async () => {
     const r = await run({ issues: [[{ key: 'A' }]], repairMs: 300 });
     const done = r.engine.start(session());
