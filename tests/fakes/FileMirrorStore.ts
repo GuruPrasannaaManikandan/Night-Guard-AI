@@ -65,7 +65,7 @@ export class FileMirrorStore extends MemoryStateStore {
   }
 
   override async *readEvents(runId: RunId, opts?: { afterSeq?: number }): AsyncIterable<ExecutionEvent> {
-    let text = '';
+    let text: string;
     try {
       text = readFileSync(join(this.runsDir, runId, 'events.jsonl'), 'utf8');
     } catch {
