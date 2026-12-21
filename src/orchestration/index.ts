@@ -13,6 +13,8 @@ export type { FailureOutcome } from './AgentFailureHandler.js';
 export { WorkflowEngine } from './WorkflowEngine.js';
 export type { EngineOutcome, EngineStages, WorkflowEngineDeps } from './WorkflowEngine.js';
 export { prepareRun } from './composition.js';
+export { runSession, exitCodeFor } from './runSession.js';
+export type { RunSessionInput, RunSessionOutcome } from './runSession.js';
 export type { PrepareRunInput, PreparedRun, RunServices } from './composition.js';
 export { TaskStateMachine, checkTransition, isTerminal } from '../core/tasks/TaskStateMachine.js';
 export type { TransitionContext } from '../core/tasks/TaskStateMachine.js';
