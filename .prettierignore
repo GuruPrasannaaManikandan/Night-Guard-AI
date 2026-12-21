@@ -1,0 +1,7 @@
+dist
+node_modules
+coverage
+runs
+.nightguard
+pnpm-lock.yaml
+docs
