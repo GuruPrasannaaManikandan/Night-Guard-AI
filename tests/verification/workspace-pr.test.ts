@@ -15,10 +15,10 @@ import { PrService, type GitHubPort } from '../../src/verification/PrService.js'
 import { RegressionVerifier } from '../../src/verification/RegressionVerifier.js';
 import { TestVerifier } from '../../src/verification/TestVerifier.js';
 import { VerificationPipeline } from '../../src/verification/VerificationPipeline.js';
-import { nodeGit } from '../../src/workspace/git.js';
+
 import { WorkspaceManager } from '../../src/workspace/WorkspaceManager.js';
 import { RUN_ID, task } from '../fakes/fixtures.js';
-import { eventTypes, fileHarness, passingEvidence, tmpDir } from '../helpers/deeraj.js';
+import { eventTypes, fileHarness, passingEvidence, testGit, tmpDir } from '../helpers/deeraj.js';
 
 function repo() {
   const dir = tmpDir('ng-target-');
@@ -47,7 +47,7 @@ const wm = (dir: string, wt = tmpDir('ng-wt-')) =>
     targetRepo: dir,
     worktreesDir: wt,
     defaultBranch: 'main',
-    git: nodeGit,
+    git: testGit,
     ledger: new FileIdempotencyLedger(path.join(tmpDir(), 'l.json')),
   });
 
@@ -98,8 +98,10 @@ describe('VerificationPipeline (F54–F60) on a real worktree', () => {
     const ws = await m.create(t, sha);
     if (!ws.ok) throw new Error();
     await fs.writeFile(path.join(ws.value.path, 'a.ts'), 'const x = 1;\n');
+    const cwds: string[] = [];
     const okRunner: CommandRunner = {
       run: async (s) => {
+        cwds.push(`${s.id}@${s.cwd}`);
         const p = path.join(s.logDir, `${s.id}.log`);
         await fs.mkdir(s.logDir, { recursive: true });
         await fs.writeFile(p, ' Tests  3 passed (3)\n');
@@ -116,13 +118,7 @@ describe('VerificationPipeline (F54–F60) on a real worktree', () => {
     };
     const { store, bus, runsDir } = await fileHarness([t]);
     const rv = new RegressionVerifier((id) => path.join(runsDir, id, 'verification', 'baseline.json'));
-    await rv.recordBaseline(RUN_ID, sha, {
-      status: 'passed',
-      failingTests: [],
-      summary: { passed: 3, failed: 0, skipped: 0 },
-      revision: sha,
-      command: { exitCode: 0 } as CommandResult,
-    });
+    // No baseline recorded up front: the pipeline records it in a clean checkout of baseSha (F56).
     const pipeline = new VerificationPipeline({
       store,
       bus,
@@ -178,6 +174,11 @@ describe('VerificationPipeline (F54–F60) on a real worktree', () => {
     } as unknown as RepairPlan;
     const result = await pipeline.verify(execution, plan, ws.value);
     expect(result).toMatchObject({ decision: 'accepted', reasons: [] });
+    expect(await rv.loadBaseline(RUN_ID)).toMatchObject({ revision: sha, available: true, failing: [] });
+    const baselineRun = cwds.find((c) => c.includes('baseline-'));
+    expect(baselineRun).toBeDefined();
+    expect(baselineRun).not.toContain(dir);
+    await expect(fs.access(baselineRun!.split('@')[1]!)).rejects.toThrow(); // throw-away checkout removed
     expect(await store.readArtifact(RUN_ID, verificationArtifactPath(execution.executionId))).toMatchObject({
       decision: 'accepted',
     });
@@ -197,26 +198,44 @@ describe('VerificationPipeline (F54–F60) on a real worktree', () => {
 describe('PrService (F62, F71)', () => {
   const now = () => new Date().toISOString();
   const ws = { path: '/w', branch: `nightguard/${RUN_ID}/sonar-1`, baseSha: 'a', createdAt: now() };
-  const gh = (existing: boolean) => {
+  const gh = (existing: 'none' | 'marked' | 'unmarked') => {
     const created: string[] = [];
     const port: GitHubPort = {
-      findPullRequestByHead: async (b) =>
-        existing
-          ? {
-              number: 5,
-              title: '',
-              head: b,
-              base: 'main',
-              author: 'a',
-              state: 'open',
-              draft: true,
-              headSha: 's',
-              updatedAt: now(),
-            }
-          : null,
+      findPullRequestByHead: async (b) => ({
+        ok: true,
+        value:
+          existing === 'none'
+            ? null
+            : {
+                number: 5,
+                title: '',
+                head: b,
+                base: 'main',
+                author: 'a',
+                state: 'open',
+                draft: true,
+                headSha: 's',
+                updatedAt: now(),
+                body:
+                  existing === 'marked'
+                    ? `x\n<!-- nightguard:task=${task('pr').taskId} run=${RUN_ID} -->`
+                    : 'hand-made PR',
+              },
+      }),
       createPullRequest: async (p) => {
         created.push(p.body);
-        return { ok: true, value: { number: 6, url: 'https://gh/6', createdAt: now() } };
+        return {
+          ok: true,
+          value: {
+            number: 6,
+            url: 'https://github.com/o/r/pull/6',
+            head: p.head,
+            base: p.base,
+            draft: p.draft,
+            createdAt: now(),
+            reused: false,
+          },
+        };
       },
     };
     return { port, created };
@@ -240,21 +259,22 @@ describe('PrService (F62, F71)', () => {
       bus,
       readArtifact: (r, p) => store.readArtifact(r, p),
       defaultBranch: 'main',
+      repoHtmlUrl: 'https://github.com/o/r',
     });
     return { s, t, result, store };
   }
 
   it('guard: needs accepted task AND persisted accepted result', async () => {
-    const a = await svc(gh(false).port, null);
+    const a = await svc(gh('none').port, null);
     expect((await a.s.createForAcceptedTask(a.t, a.result)).ok).toBe(false);
-    const b = await svc(gh(false).port, 'rejected');
+    const b = await svc(gh('none').port, 'rejected');
     const r = await b.s.createForAcceptedTask(b.t, b.result);
     expect(!r.ok && r.error.code).toBe('ILLEGAL_STATE');
-    const c = await svc(gh(false).port, 'accepted');
+    const c = await svc(gh('none').port, 'accepted');
     expect((await c.s.createForAcceptedTask({ ...c.t, state: 'verifying' }, c.result)).ok).toBe(false);
   });
   it('creates once (draft, verification table, marker), then reuses via ledger; emits pr.created / pr.reused', async () => {
-    const { port, created } = gh(false);
+    const { port, created } = gh('none');
     const { s, t, result, store } = await svc(port, 'accepted');
     const a = await s.createForAcceptedTask(t, result);
     const b = await s.createForAcceptedTask(t, result);
@@ -267,11 +287,18 @@ describe('PrService (F62, F71)', () => {
     expect(types).toContain('pr.created');
     expect(types).toContain('pr.reused');
   });
-  it('reuses an existing PR found on GitHub', async () => {
-    const { port, created } = gh(true);
+  it('existing PR without the marker is never reused or duplicated (ILLEGAL_STATE)', async () => {
+    const { port, created } = gh('unmarked');
     const { s, t, result } = await svc(port, 'accepted');
     const r = await s.createForAcceptedTask(t, result);
-    expect(r.ok && r.value).toMatchObject({ number: 5, reused: true });
+    expect(!r.ok && r.error.code).toBe('ILLEGAL_STATE');
+    expect(created).toHaveLength(0);
+  });
+  it('reuses an existing marked PR found on GitHub, with its canonical URL', async () => {
+    const { port, created } = gh('marked');
+    const { s, t, result } = await svc(port, 'accepted');
+    const r = await s.createForAcceptedTask(t, result);
+    expect(r.ok && r.value).toMatchObject({ number: 5, reused: true, url: 'https://github.com/o/r/pull/5' });
     expect(created).toHaveLength(0);
   });
 });

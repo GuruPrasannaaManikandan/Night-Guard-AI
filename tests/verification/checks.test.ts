@@ -232,6 +232,32 @@ describe('SonarQube analysis + quality gate (F57, F58)', () => {
     expect(runner.calls[0]!.secretEnv).toEqual({ SONAR_TOKEN: 'tok' });
     expect(runner.calls[0]!.argv.join(' ')).not.toContain('tok');
   });
+  it('falls back to pull_request analysis when the branch scan fails and a PR exists', async () => {
+    const runner = fakeRunner(1);
+    const client = {
+      getCeTask: async () => ({ ok: false as const }),
+      getQualityGate: async () => ({ ok: false as const }),
+    };
+    const cfg = {
+      organization: 'o',
+      projectKey: 'k',
+      hostUrl: 'h',
+      qualityGateTimeoutSec: 1,
+      sonarToken: 't',
+    };
+    await new SonarAnalysis(runner, client, cfg).analyse('.', 'nightguard/x', 'r', tmpDir(), undefined, {
+      key: '7',
+      base: 'main',
+    });
+    expect(runner.calls).toHaveLength(2);
+    expect(runner.calls[0]!.argv).toContain('-Dsonar.branch.name=nightguard/x');
+    expect(runner.calls[1]!.argv).toEqual(
+      expect.arrayContaining(['-Dsonar.pullrequest.key=7', '-Dsonar.pullrequest.base=main']),
+    );
+    const noPr = fakeRunner(1);
+    await new SonarAnalysis(noPr, client, cfg).analyse('.', 'nightguard/x', 'r', tmpDir());
+    expect(noPr.calls).toHaveLength(1);
+  });
 });
 
 describe('Flaky tests (F24–F26)', () => {

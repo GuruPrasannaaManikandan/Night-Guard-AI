@@ -51,7 +51,8 @@ async function setup(
       reset: async (w) => void resets.push(w.branch),
       patchMatches: async () => o.patchMatches ?? false,
     },
-    findPullRequestByHead: async (b) => o.prs?.[b] ?? null,
+    findPullRequestByHead: async (b) => ({ ok: true, value: o.prs?.[b] ?? null }),
+    repoHtmlUrl: 'https://github.com/o/r',
   });
   return { ...h, svc, resets, fresh };
 }
@@ -171,7 +172,7 @@ describe('RecoveryService (F65, F67, F68) through the real TaskStateMachine', ()
     await svc.apply(r.ok ? r.value : (undefined as never));
     expect((await stateOf(fresh)).tasks[t.taskId]).toMatchObject({
       state: 'accepted',
-      pullRequest: { number: 42, reused: true },
+      pullRequest: { number: 42, reused: true, url: 'https://github.com/o/r/pull/42' },
     });
     expect(await eventTypes(fresh)).toContain('pr.reused');
   });

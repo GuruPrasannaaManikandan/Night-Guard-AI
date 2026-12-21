@@ -29,7 +29,10 @@ import type { TestVerifier } from './TestVerifier.js';
 export interface PipelineDeps {
   store: Pick<StateStore, 'writeArtifact'>;
   bus: Pick<EventBus, 'emit'>;
-  workspace: Pick<WorkspaceManager, 'verifyIsolation' | 'worktreeRevision'>;
+  workspace: Pick<WorkspaceManager, 'verifyIsolation' | 'worktreeRevision'> & {
+    /** F56: run `fn` in a clean detached checkout of `baseSha` (WorkspaceManager.withCleanCheckout). */
+    withCleanCheckout?<T>(baseSha: string, fn: (dir: string) => Promise<T>): Promise<T>;
+  };
   /** Branch info recorded at run start (Agneay's BranchDetector): the "before" for the isolation check. */
   branchAtStart: () => Promise<BranchInfo>;
   build: BuildVerifier;
@@ -42,6 +45,7 @@ export interface PipelineDeps {
       revision: string,
       logDir: string,
       signal?: AbortSignal,
+      pr?: { key: string; base: string },
     ): Promise<{
       analysis: AnalysisResult;
       qualityGate: QualityGateResult;
@@ -56,10 +60,30 @@ export interface PipelineDeps {
   policy: AcceptancePolicy;
   commands: { build?: string; test?: string; timeoutSec: number };
   runsDir: string;
+  /** Open PR for the task branch, if any: enables Sonar's pull_request analysis fallback. */
+  pullRequestFor?: (ws: Workspace) => Promise<{ key: string; base: string } | undefined>;
 }
 
 export class VerificationPipeline {
   constructor(private readonly d: PipelineDeps) {}
+
+  /**
+   * F56: the baseline is recorded once per run (cached at verification/baseline.json) by running the test
+   * command in a clean checkout of the task's base SHA, never in the target's main checkout.
+   */
+  private async baseline(runId: string, ws: Workspace, ctx: CheckContext, signal?: AbortSignal) {
+    const cached = await this.d.regression.loadBaseline(runId);
+    if (cached || !this.d.commands.test || !this.d.workspace.withCleanCheckout) return cached;
+    const test = this.d.commands.test;
+    const tests = await this.d.workspace.withCleanCheckout(ws.baseSha, (dir) =>
+      this.d.tests.verify(
+        test,
+        { ...ctx, cwd: dir, revision: ws.baseSha, executionId: `${ctx.executionId}-baseline` },
+        signal,
+      ),
+    );
+    return this.d.regression.recordBaseline(runId, ws.baseSha, tests);
+  }
 
   async verify(
     execution: RepairExecution,
@@ -126,7 +150,7 @@ export class VerificationPipeline {
       const regression =
         plan.verification.regression === 'skip'
           ? noRegression
-          : this.d.regression.compare(await this.d.regression.loadBaseline(runId), tests);
+          : this.d.regression.compare(await this.baseline(runId, ws, ctx, signal), tests);
       await emit('verify.regression', {
         status: regression.status,
         revision,
@@ -138,6 +162,7 @@ export class VerificationPipeline {
         revision,
         logDir,
         signal,
+        await this.d.pullRequestFor?.(ws),
       );
       await emit('verify.analysis', {
         status: analysis.status,

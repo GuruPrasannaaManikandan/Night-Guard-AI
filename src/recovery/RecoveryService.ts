@@ -23,6 +23,9 @@ import { atomicWrite } from '../persistence/atomicWrite.js';
 import type { FileStateStore } from '../persistence/FileStateStore.js';
 import { isPidAlive } from '../persistence/lock.js';
 import { verificationArtifactPath } from '../verification/artifacts.js';
+import { hasMarker, prUrl } from '../verification/PrService.js';
+import type { GitHubPort } from '../verification/PrService.js';
+import { promises as fs } from 'node:fs';
 
 const C = 'recovery/RecoveryService';
 
@@ -57,10 +60,12 @@ export interface RecoveryDeps {
     /** Does the worktree still hold exactly the change that was being verified? */
     patchMatches(task: Task): Promise<boolean>;
   };
-  /** Agneay: GitHubAdapter.findPullRequestByHead. Return null when none. */
-  findPullRequestByHead(
-    branch: string,
-  ): Promise<(PullRequestRecord & { body?: string; url?: string }) | null>;
+  /** Agneay: GitHubAdapter.findPullRequestByHead (pass the adapter's method). */
+  findPullRequestByHead: GitHubPort['findPullRequestByHead'];
+  /** GitHubRepository.htmlUrl, for canonical PR URLs. */
+  repoHtmlUrl: string;
+  /** `.nightguard/locks` (SessionManager D16): a live pid in `<repositoryId>.lock` ⇒ RUN_LOCKED. */
+  locksDir?: string;
   /**
    * Optional engine hooks. Without them recovery falls back to safe behaviour that the current engine can run:
    * rerun_verification → restart the stage (re-repair + verify); reconcile_pr without a PR → leave accepted,
@@ -70,7 +75,6 @@ export interface RecoveryDeps {
   publishAccepted?: (runId: RunId, taskId: TaskId) => Promise<void>;
 }
 
-export const prMarker = (taskId: TaskId): string => `<!-- nightguard:task=${taskId}`;
 const ACTIVE: readonly TaskState[] = ['assigned', 'running', 'verifying'];
 
 export class DefaultRecoveryService implements RecoveryService {
@@ -178,8 +182,8 @@ export class DefaultRecoveryService implements RecoveryService {
 
     // verifying (or interrupted in verify/publish), or accepted without a persisted PR ref
     const branch = task.workspace?.branch;
-    const pr = branch ? await this.d.findPullRequestByHead(branch) : null;
-    const marked = !!pr && (pr.body === undefined || pr.body.includes(prMarker(task.taskId)));
+    const pr = branch ? await this.findPr(branch) : null;
+    const marked = !!pr && hasMarker(pr.body, task.taskId);
     const accepted = (await this.acceptedResult(runId, task)) !== null;
 
     if (task.state === 'accepted') {
@@ -311,7 +315,8 @@ export class DefaultRecoveryService implements RecoveryService {
   }
 
   private async reconcilePr(runId: RunId, task: Task): Promise<void> {
-    const pr = task.workspace ? await this.d.findPullRequestByHead(task.workspace.branch) : null;
+    const found = task.workspace ? await this.findPr(task.workspace.branch) : null;
+    const pr = found && hasMarker(found.body, task.taskId) ? found : null;
     if (task.state !== 'accepted') {
       const result = await this.acceptedResult(runId, task);
       if (!result) {
@@ -326,7 +331,7 @@ export class DefaultRecoveryService implements RecoveryService {
       await this.d.transition(runId, task.taskId, 'accepted', { verification: result, recovery: true });
     }
     if (pr) {
-      const ref = toRef(pr);
+      const ref = toRef(pr, this.d.repoHtmlUrl);
       await this.d.store.update(runId, (s) => {
         const t = s.tasks[task.taskId];
         if (t) t.pullRequest = ref;
@@ -372,8 +377,28 @@ export class DefaultRecoveryService implements RecoveryService {
     return r?.decision === 'accepted' && r.taskId === task.taskId ? r : null;
   }
 
+  /** A failed lookup is not "no PR": recovery must not guess, so it fails (RECOVERY_UNSAFE via plan/apply). */
+  private async findPr(branch: string): Promise<(PullRequestRecord & { body?: string }) | null> {
+    const r = await this.d.findPullRequestByHead(branch);
+    if (!r.ok) throw new NightGuardFailure(r.error);
+    return r.value;
+  }
+
+  /** Owner pid from runs/<runId>/pid.json, else from the repository lock if it belongs to this run. */
   private async ownerPid(runId: RunId): Promise<number | null> {
     const j = await this.d.store.readArtifact<{ pid?: number }>(runId, 'pid.json');
+    if (typeof j?.pid === 'number' && isPidAlive(j.pid)) return j.pid;
+    if (this.d.locksDir) {
+      const s = await this.d.store.load(runId);
+      if (s.ok) {
+        const lock = await fs
+          .readFile(path.join(this.d.locksDir, `${s.value.session.repositoryId}.lock`), 'utf8')
+          .then((t) => JSON.parse(t) as { pid?: number; runId?: string })
+          .catch(() => null);
+        if (lock && typeof lock.pid === 'number' && (lock.runId === undefined || lock.runId === runId))
+          return lock.pid;
+      }
+    }
     return typeof j?.pid === 'number' ? j.pid : null;
   }
 
@@ -461,10 +486,10 @@ export class DefaultRecoveryService implements RecoveryService {
 
 const recordPath = (r: RecoveryRecord): string => `recovery/${r.recoveredAt.replace(/[:.]/g, '-')}.json`;
 
-function toRef(pr: PullRequestRecord & { url?: string }): PullRequestRef {
+function toRef(pr: PullRequestRecord, repoHtmlUrl: string): PullRequestRef {
   return {
     number: pr.number,
-    url: pr.url ?? `#${pr.number}`,
+    url: prUrl(repoHtmlUrl, pr.number),
     head: pr.head,
     base: pr.base,
     draft: pr.draft,

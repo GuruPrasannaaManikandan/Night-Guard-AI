@@ -14,19 +14,29 @@ import { verificationArtifactPath } from './artifacts.js';
 
 const C = 'verification/PrService';
 
-/** Port to Agneay's GitHubAdapter. `body`/`url` are optional extensions used for the dedupe marker. */
+/**
+ * Port = the subset of Agneay's GitHubAdapter (src/integrations/github/GitHubAdapter.ts) used here, with his exact
+ * shapes: pass the adapter itself. `body` on the found PR is needed for the explicit marker check; Agneay's
+ * adapter should include `body: match.body ?? ''` (contract proposal: PullRequestRecord.body?).
+ */
 export interface GitHubPort {
-  findPullRequestByHead(
-    branch: string,
-  ): Promise<(PullRequestRecord & { body?: string; url?: string }) | null>;
-  createPullRequest(p: {
+  findPullRequestByHead(branch: string): Promise<Result<(PullRequestRecord & { body?: string }) | null>>;
+  createPullRequest(input: {
     head: string;
     base: string;
     title: string;
     body: string;
     draft: boolean;
-  }): Promise<Result<{ number: number; url: string; createdAt: string }>>;
+  }): Promise<Result<PullRequestRef>>;
 }
+
+/** The dedupe marker. A PR counts as NightGuard's for this task only if its body contains it. */
+export const prMarker = (taskId: string): string => `<!-- nightguard:task=${taskId} `;
+export const hasMarker = (body: string | undefined, taskId: string): boolean =>
+  typeof body === 'string' && body.includes(prMarker(taskId));
+/** Canonical web URL of a PR: https://github.com/<owner>/<repo>/pull/<n>. */
+export const prUrl = (repoHtmlUrl: string, n: number): string =>
+  `${repoHtmlUrl.replace(/\/+$/, '')}/pull/${n}`;
 
 export function renderPrBody(task: Task, v: VerificationResult): string {
   const e = v.evidence;
@@ -71,6 +81,8 @@ export interface PrServiceDeps {
   /** Reads the persisted VerificationResult (FileStateStore.readArtifact). */
   readArtifact<T>(runId: RunId, relPath: string): Promise<T | undefined>;
   defaultBranch: string;
+  /** e.g. https://github.com/owner/repo (GitHubRepository.htmlUrl): used for canonical PR URLs. */
+  repoHtmlUrl: string;
   draft?: boolean;
   titleFor?: (t: Task) => string;
 }
@@ -105,14 +117,29 @@ export class PrService {
     const draft = this.d.draft ?? true;
     const prev = (await this.d.ledger.get(key)) as PullRequestRef | undefined;
     if (prev) return this.done(runId, task, { ...prev, reused: true });
-    const existing = await this.d.github.findPullRequestByHead(branch);
-    if (
-      existing &&
-      (existing.body === undefined || existing.body.includes(`nightguard:task=${task.taskId}`))
-    ) {
+    const found = await this.d.github.findPullRequestByHead(branch);
+    if (!found.ok) return fail({ ...found.error, code: 'PR_CREATE_FAILED', retryable: true });
+    const existing = found.value;
+    if (existing) {
+      if (!hasMarker(existing.body, task.taskId)) {
+        // A PR already exists for our branch but we cannot prove it is ours: never reuse or duplicate it.
+        return fail(
+          makeError(
+            'ILLEGAL_STATE',
+            `PR #${existing.number} exists for ${branch} without the nightguard:task=${task.taskId} marker`,
+            C,
+            'createForAcceptedTask',
+            {
+              runId,
+              taskId: task.taskId,
+              details: { number: existing.number, bodyAvailable: existing.body !== undefined },
+            },
+          ),
+        );
+      }
       const ref: PullRequestRef = {
         number: existing.number,
-        url: existing.url ?? `#${existing.number}`,
+        url: prUrl(this.d.repoHtmlUrl, existing.number),
         head: existing.head,
         base: existing.base,
         draft: existing.draft,
@@ -143,12 +170,8 @@ export class PrService {
       return fail(error);
     }
     const ref: PullRequestRef = {
-      number: r.value.number,
-      url: r.value.url,
-      head: branch,
-      base: this.d.defaultBranch,
-      draft,
-      createdAt: r.value.createdAt,
+      ...r.value,
+      url: r.value.url || prUrl(this.d.repoHtmlUrl, r.value.number),
       reused: false,
     };
     await this.d.ledger.record(key, ref);

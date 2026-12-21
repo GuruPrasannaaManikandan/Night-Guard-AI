@@ -63,3 +63,23 @@ Nothing is marked `verified`: §20 needs the live Sonar run, a live PR and the p
 - A valid `state.json` is authoritative, because the state machine persists before it emits (D7). Recovery falls
   back to the checkpoint snapshot plus replayed `task.state_changed` events only when `state.json` is corrupt.
 - Checkpoint files carry an extra `lastEventSeq` (not part of the shared `Checkpoint` type) for that replay.
+
+## Response to the PR #3 review (Issue #6)
+
+| Review item | Status on `feat/deeraj-on-orchestration` |
+|---|---|
+| Remove npm `package.json` / `package-lock.json` / `tsconfig.json` | Done. This branch sits on the unified pnpm root from #2 (zod 4.6.7, ulid 3.0.2) and adds no dependencies. |
+| Duplicate `src/workspace/git.ts` | Removed. `WorkspaceManager` takes a `GitRunner`, which is the `run(cwd, args)` subset of Agneay's `Git`, so you pass `new ExecaGit()`. Tests use a stand-in until #4 lands. |
+| `StateStore.writeArtifact` | Implemented (atomic, path-escape checked). |
+| Contracts: `appendEvent`, `DiscoveryTaskId`, `RunState.discoveries` | Uses the #2 contracts as they are (C1, C5, C6). `RunStateSchema` validates `discoveries`. My 7 proposals are reduced to 2: `StateStore.readArtifact` and `PullRequestRecord.body?`. VerificationResults are artifacts, `lastEventSeq` lives in a sidecar file, and recoveries are artifacts, so the other 5 need no contract change. |
+| `VerificationPipeline.verify`, `WorkspaceManager.verifyIsolation` signatures | Match `ports.ts`, which is checked at compile time in `tests/verification/workspace-pr.test.ts`. |
+| `PrService.createForAcceptedTask` | Signature matches `ports.ts`. URLs are canonical (`<repo htmlUrl>/pull/<n>`). An existing PR is reused only if its body contains `nightguard:task=<taskId>`; an unmarked PR gives `ILLEGAL_STATE` and nothing is created. The port is Agneay's `GitHubAdapter` with his exact shapes, and the adapter should return `body` from `pulls.list`. |
+| Verification events go through `EventBus.emit` | Yes for the pipeline, recovery and registry. The store's own `checkpoint.*` events go through the bus too once `store.attachBus(bus)` is called. |
+| `RecoveryService.apply()` ↔ `WorkflowEngine.resume()` cycle | No cycle. `apply()` never calls the engine: `resume(session, record)` calls `apply`, then launches the queued tasks. |
+| Attempt double-increment | One owner: the state machine (`retry_pending → queued`). `keepAttempt` is used when the work never started. |
+| Residual `retry_pending` | Included: requeued (or `failed` when the retry budget is spent). |
+| `{ recovery: true }` | On every recovery transition. |
+| `pid.json` + `.nightguard/locks/<repoId>.lock` | Both checked (`RecoveryDeps.locksDir`). A live pid gives `RUN_LOCKED`. |
+| `RegressionVerifier.recordBaseline` | Wired. The pipeline records the baseline once per run in a throw-away detached checkout of `baseSha` (`WorkspaceManager.withCleanCheckout`). |
+| Sonar `pull_request` fallback | If the branch scan fails and a PR exists (`PipelineDeps.pullRequestFor`), it rescans with `sonar.pullrequest.key/branch/base`. |
+| CI | typecheck, lint, prettier, madge, 298 tests, build: all green locally. CI sets `autocrlf false`, so the Windows CRLF warnings do not apply there. |

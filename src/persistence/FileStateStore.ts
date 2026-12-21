@@ -12,7 +12,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { ulid } from 'ulid';
 import type { Result, RunId, TaskId } from '../contracts/common.js';
-import type { ExecutionEvent, EventInput } from '../contracts/events.js';
+import type { EventBus, ExecutionEvent, EventInput } from '../contracts/events.js';
 import type { MaintenanceSession, SessionState } from '../contracts/orchestration.js';
 import type {
   AttemptRecord,
@@ -52,7 +52,21 @@ export class FileStateStore implements StateStore {
   private readonly eventSeq = new Map<RunId, number>();
   private readonly checkpointSeq = new Map<RunId, number>();
 
+  private bus: Pick<EventBus, 'emit'> | null = null;
+
   constructor(private readonly opts: FileStateStoreOptions) {}
+
+  /**
+   * The EventBus is built on top of this store (bus -> appendEvent), so it is attached after construction.
+   * Once attached, the store's own events (checkpoint.*) go through it: validation, redaction, live logs.
+   */
+  attachBus(bus: Pick<EventBus, 'emit'>): void {
+    this.bus = bus;
+  }
+
+  private emit(e: EventInput): Promise<unknown> {
+    return this.bus ? this.bus.emit(e) : this.appendEvent(e);
+  }
 
   get runsDir(): string {
     return this.opts.runsDir;
@@ -312,7 +326,7 @@ export class FileStateStore implements StateStore {
       }
     });
     if (r.ok) {
-      await this.appendEvent({
+      await this.emit({
         runId,
         type: 'checkpoint.written',
         status: 'succeeded',
@@ -321,7 +335,7 @@ export class FileStateStore implements StateStore {
       const { lastEventSeq: _omit, ...cp } = r.value;
       return ok(cp);
     }
-    await this.appendEvent({
+    await this.emit({
       runId,
       type: 'checkpoint.failed',
       status: 'failed',

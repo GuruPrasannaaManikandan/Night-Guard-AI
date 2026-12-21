@@ -64,7 +64,24 @@ export class SonarAnalysis {
     revision: string,
     logDir: string,
     signal?: AbortSignal,
+    pr?: { key: string; base: string },
   ): Promise<{ analysis: AnalysisResult; qualityGate: QualityGateResult }> {
+    const first = await this.scanOnce(cwd, branch, revision, logDir, signal, undefined);
+    // Fallback (doc 03 F57): plans without branch analysis reject sonar.branch.name; analyse as a PR instead.
+    if (first.analysis.status === 'failed' && first.scanFailed && pr) {
+      return this.scanOnce(cwd, branch, revision, logDir, signal, pr);
+    }
+    return { analysis: first.analysis, qualityGate: first.qualityGate };
+  }
+
+  private async scanOnce(
+    cwd: string,
+    branch: string,
+    revision: string,
+    logDir: string,
+    signal: AbortSignal | undefined,
+    pr: { key: string; base: string } | undefined,
+  ): Promise<{ analysis: AnalysisResult; qualityGate: QualityGateResult; scanFailed?: boolean }> {
     const base: AnalysisResult = {
       status: 'unavailable',
       projectKey: this.cfg.projectKey,
@@ -74,7 +91,7 @@ export class SonarAnalysis {
     };
     const scan = await this.runner.run(
       {
-        id: 'sonar-scan',
+        id: pr ? 'sonar-scan-pr' : 'sonar-scan',
         cwd,
         logDir,
         timeoutSec: this.cfg.scannerTimeoutSec ?? 900,
@@ -84,7 +101,13 @@ export class SonarAnalysis {
           '@sonar/scan',
           `-Dsonar.organization=${this.cfg.organization}`,
           `-Dsonar.projectKey=${this.cfg.projectKey}`,
-          `-Dsonar.branch.name=${branch}`,
+          ...(pr
+            ? [
+                `-Dsonar.pullrequest.key=${pr.key}`,
+                `-Dsonar.pullrequest.branch=${branch}`,
+                `-Dsonar.pullrequest.base=${pr.base}`,
+              ]
+            : [`-Dsonar.branch.name=${branch}`]),
           `-Dsonar.host.url=${this.cfg.hostUrl}`,
         ],
         secretEnv: { SONAR_TOKEN: this.cfg.sonarToken },
@@ -92,7 +115,11 @@ export class SonarAnalysis {
       signal,
     );
     if (scan.exitCode !== 0)
-      return { analysis: { ...base, status: 'failed' }, qualityGate: mapQualityGate({ ok: false }) };
+      return {
+        analysis: { ...base, status: 'failed' },
+        qualityGate: mapQualityGate({ ok: false }),
+        scanFailed: !scan.timedOut,
+      };
     const rt = await fs.readFile(path.join(cwd, '.scannerwork', 'report-task.txt'), 'utf8').catch(() => '');
     const ceTaskId = parseReportTask(rt).ceTaskId;
     if (!ceTaskId)

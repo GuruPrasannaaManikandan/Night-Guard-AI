@@ -14,7 +14,6 @@ import type { Workspace } from '../contracts/workspace.js';
 import { fail, makeError, NightGuardFailure, ok } from '../core/errors.js';
 import type { IdempotencyLedger } from '../persistence/IdempotencyLedger.js';
 import { opKeys } from '../persistence/IdempotencyLedger.js';
-import type { Git } from './git.js';
 
 const C = 'workspace/WorkspaceManager';
 const REPAIR_BRANCH = /^nightguard\//;
@@ -22,11 +21,23 @@ const REPAIR_BRANCH = /^nightguard\//;
 export const repairBranch = (t: Pick<Task, 'runId' | 'kind' | 'taskId'>): string =>
   `nightguard/${t.runId}/${taskKeyOf(t.kind, t.taskId)}`;
 
+/**
+ * The subset of Agneay's `Git` (src/repository/git.ts, `ExecaGit`) this module uses. Pass `new ExecaGit()`;
+ * no second git wrapper exists in this module.
+ */
+export interface GitRunner {
+  run(
+    cwd: string,
+    args: string[],
+    opts?: { timeoutSec?: number },
+  ): Promise<{ stdout: string; stderr: string; exitCode: number | null }>;
+}
+
 export interface WorkspaceManagerOptions {
   targetRepo: string;
   worktreesDir: string;
   defaultBranch: string;
-  git: Git;
+  git: GitRunner;
   ledger: IdempotencyLedger;
 }
 
@@ -41,9 +52,9 @@ export class WorkspaceManager {
   constructor(private readonly o: WorkspaceManagerOptions) {}
 
   private async g(args: string[], cwd = this.o.targetRepo): Promise<string> {
-    const r = await this.o.git(args, cwd);
+    const r = await this.o.git.run(cwd, args);
     if (r.exitCode !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`);
-    return r.stdout;
+    return r.stdout.trim();
   }
 
   async create(task: Task, baseSha: string): Promise<Result<Workspace>> {
@@ -152,7 +163,7 @@ export class WorkspaceManager {
       );
     }
     await this.g(['add', '-A'], ws.path);
-    const staged = await this.o.git(['diff', '--cached', '--quiet'], ws.path);
+    const staged = await this.o.git.run(ws.path, ['diff', '--cached', '--quiet']);
     if (staged.exitCode === 0) return this.g(['rev-parse', 'HEAD'], ws.path); // already committed (idempotent)
     await this.g(
       [
@@ -183,13 +194,28 @@ export class WorkspaceManager {
     const sha = await this.g(['rev-parse', 'HEAD'], ws.path);
     const key = opKeys.push(ws.branch, sha);
     if (await this.o.ledger.get(key)) return ok(undefined);
-    const r = await this.o.git(['push', 'origin', `HEAD:refs/heads/${ws.branch}`], ws.path);
+    const r = await this.o.git.run(ws.path, ['push', 'origin', `HEAD:refs/heads/${ws.branch}`]);
     if (r.exitCode !== 0) return fail(makeError('GITHUB_UNAVAILABLE', `push failed: ${r.stderr}`, C, 'push'));
     await this.o.ledger.record(key, { sha });
     return ok(undefined);
   }
 
   async remove(ws: Workspace): Promise<void> {
-    await this.o.git(['worktree', 'remove', '--force', ws.path], this.o.targetRepo);
+    await this.o.git.run(this.o.targetRepo, ['worktree', 'remove', '--force', ws.path]);
+  }
+
+  /**
+   * F56 baseline: runs `fn` in a throw-away detached worktree at `baseSha` (never the target's main checkout),
+   * then removes it.
+   */
+  async withCleanCheckout<T>(baseSha: string, fn: (dir: string) => Promise<T>): Promise<T> {
+    const dir = path.resolve(this.o.worktreesDir, `baseline-${baseSha.slice(0, 12)}-${process.pid}`);
+    await fs.mkdir(path.dirname(dir), { recursive: true });
+    await this.g(['worktree', 'add', '--detach', dir, baseSha]);
+    try {
+      return await fn(dir);
+    } finally {
+      await this.o.git.run(this.o.targetRepo, ['worktree', 'remove', '--force', dir]);
+    }
   }
 }

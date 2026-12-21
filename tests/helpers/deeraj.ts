@@ -18,6 +18,7 @@ export async function fileHarness(tasks: Task[] = [], runsDir = tmpDir()) {
     for (const t of tasks) s.tasks[t.taskId] = structuredClone(t);
   });
   const bus = new DefaultEventBus({ store, redactor: REDACTOR });
+  store.attachBus(bus);
   const sm = new TaskStateMachine({ store, bus });
   return { store, bus, sm, runsDir };
 }
@@ -59,3 +60,24 @@ export function passingEvidence(rev = 'r1', taskId = 't-0000000000000001'): Veri
     issueResolution: { issueId: 'sonar:x', taskId, revision: rev, resolved: 'yes', evidence: 'closed' },
   };
 }
+
+/** TEST-ONLY stand-in for Agneay's ExecaGit (same `run(cwd, args)` shape) until PR #4 lands. */
+import { execFile } from 'node:child_process';
+export const testGit = {
+  run: (cwd: string, args: string[]) =>
+    new Promise<{ stdout: string; stderr: string; exitCode: number | null }>((resolve) => {
+      execFile(
+        'git',
+        args,
+        { cwd, windowsHide: true, maxBuffer: 64 * 1024 * 1024 },
+        (err, stdout, stderr) => {
+          const code = err
+            ? typeof (err as { code?: unknown }).code === 'number'
+              ? (err as { code: number }).code
+              : 1
+            : 0;
+          resolve({ stdout: String(stdout), stderr: String(stderr), exitCode: code });
+        },
+      );
+    }),
+};
