@@ -49,6 +49,11 @@ The handle differs from doc 01 §4.1 on purpose. `OmegaRuntimeHandle` exposes `r
 | I14 | `resume()` continues every task `RecoveryService.apply` left non-terminal (see the proposal, C15), so no `retry_pending` or `verifying` task is stranded. `rerun_verification` currently restarts the stage, because the `RepairExecution` can't be read back without `StateStore.readArtifact` (proposal C12). | Gemini review #1. |
 | I15 | A task whose repair agent is unavailable stays `queued`, gives its `maxTasksPerRun` slot back and is reported once (`task.handoff_failed`, reason `AGENT_UNAVAILABLE`) until the agent is available again. It no longer keeps an idle run alive or hot-loops. | Gemini review #2. |
 | I16 | A discovery cut short by a stop request is recorded `interrupted` (not `failed`). `providers: []` means no override (it used to crash). `src/index.ts` is the package entry for `main` / `exports`. | Gemini review #6, #5, #4. |
+| I17 | Verifier and reporter run as Omega durable runs (`submitDurable` + `dispatchDurable`); the durable run id is the assignment's `omegaRunId`. Scout/planner discovery stays a direct `app.run`, because it needs a native Omega handoff inside one run. | F40, doc 01. |
+| I18 | `runSession` (`src/orchestration/runSession.ts`) is the one entry point for `nightguard run` and the detached child; exit codes follow doc 04 §4.1 (`exitCodeFor`). | Proposal C18. |
+| I19 | Lock files: the lock is hard-linked from `<lock>.<pid>.<rand>.tmp`; breaking a stale lock is guarded by the directory `<lock>.break`. Both live in `.nightguard/locks/`. | F75, proposal C19. |
+| I20 | A stage that ignores the abort signal past the 30 s shutdown grace has its task marked `interrupted` (`shutdown_grace_expired`). If that stage returns later, it can only emit `agent.failed`; the task does not advance. | F77. |
+| I21 | The intermittent F43 failure ("expected 3 to be <= 2") was in the test's metric (intervals that intersect one interval), not in the engine. The test now uses a sweep-line maximum and a clock-free in-flight counter. | Commit `0702ab6`. |
 
 ## 4. Interfaces that affect other developers (please confirm)
 
@@ -69,25 +74,34 @@ The handle differs from doc 01 §4.1 on purpose. `OmegaRuntimeHandle` exposes `r
 
 Every review-package decision D1–D18 that orchestration touches was implemented with the **recommended option**. They are still pending four-way confirmation. The exact matrix edits, including the new items C12–C15 found while fixing review findings, are in [proposals/PR2_CONTRACT_CHANGES.md](proposals/PR2_CONTRACT_CHANGES.md) with a sign-off table. `INTEGRATION_MATRIX.md` is unchanged until the owners confirm.
 
-## 5. Function status
+## 5. Function status and evidence
 
-| ID | Implemented in | Automated tests (run) | Remaining for `verified` |
-|---|---|---|---|
-| F39 | `OmegaRuntimeFactory`, `runtime/omega.ts`, `agents/definitions.ts` | `omegaRuntime.test.ts` (real Omega; missing model; failed probe; unknown vendor) | live `NG_IT_OMEGA=1` + events file |
-| F40 | `TaskDispatcher` (repair and verify stages) | `dispatchHandoff.test.ts`, `engine.test.ts`, `omegaRuntime.test.ts` (real Omega run id) | live slice events; durable-run submission (doc 01 F40 names `DurableRunController.submit` for agent stages — not used yet) |
-| F41 | `HandoffManager.send` | `dispatchHandoff.test.ts`, `omegaRuntime.test.ts` | live slice inspection |
-| F42 | `HandoffManager.handoff/ack`, engine chain | `dispatchHandoff.test.ts`, `engine.test.ts` (full chain) | live slice |
-| F43 | `WorkflowEngine` | `engine.test.ts` (timestamps, limit 2, dependency order) | — (unit evidence suffices per spec) |
-| F44 | `AgentStatusTracker` + Omega hooks | `agentStatus.test.ts`, `endToEnd.int.test.ts` | `nightguard status` (Agneay CLI) |
-| F45 | `TaskGraph` + engine | `taskGraph.test.ts`, `engine.test.ts` | — |
-| F46 | `AgentFailureHandler` + engine (incl. throwing stages) | `dispatchHandoff.test.ts`, `engine.test.ts`, `endToEnd.int.test.ts` | live: kill Tirion mid-run; Deeraj's real RetryPolicy |
-| F72 | `WorkflowEngine` loop + rediscovery | `engine.test.ts` | live 30-min rehearsal, then the 6-hour run |
-| F73 | `Scheduler` | `runtime.test.ts` | — |
-| F74 | `Detach` | `detach.int.test.ts` (real detached process) | manual: close terminal, `status` from a new shell |
-| F75 | `SessionManager` | `runtime.test.ts` | — |
-| F76 | `Heartbeat`, `StatusProvider` | `runtime.test.ts` | compare with real `state.json` |
-| F77 | `ShutdownController` + engine + subagent cancel; `resume` | `runtime.test.ts`, `engine.test.ts` (incl. resume with a fake RecoveryService), `endToEnd.int.test.ts` (real supervisor) | `resume` with Deeraj's real RecoveryService; `rerun_verification` needs proposal C12 |
-| F78 | `resolveLimits`, engine, RepairStage | `runtime.test.ts`, `engine.test.ts`, `endToEnd.int.test.ts` (real supervisor timeout) | live Tirion timeout |
+Status words: **Implemented** = the behaviour is in `src/`. **Tested** = automated tests of it pass
+(other owners' services are test doubles). **Verified** = the verification method named in
+INTEGRATION_MATRIX §13 is fully met. **Blocked** = what is left needs a teammate's module or credentials.
+Results are from `pnpm validate` on 2026-12-22 (Windows, Node 22.14): 292 passed, 3 skipped (two
+credential-gated live tests, and the real-SIGTERM test, which cannot run on Windows). See §7.
+
+| ID | Implemented behaviour | Tests (file › case) | Result | Remaining limitation | Status |
+|---|---|---|---|---|---|
+| F39 | Real Omega init registers 5 agents, liveness probe, `agent.initialised`; missing model / failed probe / unknown vendor / `providers: []` ⇒ `OMEGA_INIT_FAILED`; `runSession` then marks the session `failed_to_start` (never `running`) | `omegaRuntime.test.ts` › F39 ×5; `runSession.test.ts` › init failure | pass | Live provider init (`NG_IT_OMEGA=1`) not run: no model key here | Tested; live **blocked (credentials)** |
+| F40 | plan/repair/verify routed to planner/repair/verifier; unavailable ⇒ `AGENT_UNAVAILABLE`, task stays `queued` (no budget used, reported once); verifier dispatched with `task.assigned`; verifier and reporter run as Omega **durable runs** (`DurableRunController.submit` + `dispatch`); `omegaRunId` = durable run id, bound before the agent runs | `dispatchHandoff.test.ts` › F40 ×6; `engine.test.ts` › F40 verify ×4, Gemini #2 ×2; `omegaRuntime.test.ts` › durable id before run | pass | Live slice not run | Tested; live **blocked (credentials)** |
+| F41 | Messages persisted with sender, recipient, taskId, type, correlationId = executionId; invalid envelope / unknown correlationId ⇒ `AGENT_MESSAGE_INVALID` + `agent.message_rejected`; the task never reaches `verifying` or `accepted` | `dispatchHandoff.test.ts` › F41/F42; `engine.test.ts` › F41/F42 ×4 | pass | Live slice not run | Tested; live **blocked** |
+| F42 | scout→planner→repair→verifier→reporter handoffs with one taskId; failed persistence ⇒ `HANDOFF_FAILED` (manager leaves the state alone), then F46 retries; a failed handoff is never `accepted` | `engine.test.ts` › handoff chain, F41/F42 ×4; `omegaRuntime.test.ts` › native handoff | pass | Live slice not run | Tested; live **blocked** |
+| F43 | Dependent tasks wait; at most `maxConcurrentTasks` at once; `TaskGraph.assertReady` guarded assertion fails the run closed if a blocked task is ever offered | `engine.test.ts` › F43 ×3, 8-task stress, guarded assertion, `maxSimultaneous`; `taskGraph.test.ts` › assertReady | pass, 5/5 repeated; a `<=` mutation fails both limit tests | — | **Verified** |
+| F44 | `initialising→idle→running→idle`, `running→failed`; stale records reported `stale` by `StatusProvider` (never persisted) | `agentStatus.test.ts` ×5; `runtime.test.ts` › F76 | pass | Display in `nightguard status` is Agneay's CLI | **Verified** (unit, as specified); CLI display blocked (Agneay) |
+| F45 | Chain, independent, failed predecessor (`skipped`, `DEPENDENCY_FAILED`), cycle (`TASK_DEPENDENCY_CYCLE`), same-file edges | `taskGraph.test.ts` ×8; `engine.test.ts` › F45 | pass | — | **Verified** |
+| F46 | Retry to the limit then `failed`; other tasks' attempts untouched; thrown stages, crashes between stages, loop crashes, discovery and reporter crashes all end in a non-active state | `engine.test.ts` › F45/F46, F46 regression ×5, exceptions ×3; `endToEnd.int.test.ts` › Tirion exit 1 | pass | The "missing from report" check needs Agneay's report; the real RetryPolicy is Deeraj's | Tested; report **blocked (Agneay)**, RetryPolicy **blocked (Deeraj)** |
+| F72 | Unattended loop with rediscovery and limits; nothing reads stdin; a durable run that asks for input fails without retry | `runSession.int.test.ts` › detached run with stdin closed; `omegaRuntime.test.ts` › parked run; `engine.test.ts` › F72/F78 | pass | Live 30-min rehearsal and 6-hour run; Tirion `fail-on-ask` is Chetan's | Tested; live **blocked (credentials, Chetan)** |
+| F73 | `--start-at` only; `session.scheduled`; ≤ 60 s chunks; invalid or past ⇒ `CONFIG_INVALID`; cron ⇒ not implemented (exit 2); a stop during the wait ends `stopped` before Omega init | `scheduler.fakeclock.test.ts` ×3 (120 s ± 5 s, clock jump); `runtime.test.ts` › F73 ×3; `runSession.test.ts` › scheduled, stop during wait | pass | — | **Verified** |
+| F74 | Detached child, `pid.json`, waits ≤ 30 s for `session.started`, child failure reported | `detach.int.test.ts` ×3; `runSession.int.test.ts` › detach + status from a second process, child that cannot start | pass | Manual check (close the terminal, `nightguard status` in a new shell) needs Agneay's CLI | Tested; manual step **blocked (Agneay CLI)** |
+| F75 | runId per §6.1; one run per repository; lock created atomically (temp file + hard link), stale lock broken under an exclusive guard, ownership checked on create and release; `RUN_NOT_FOUND`; `RUN_LOCKED` ⇒ exit 6 | `lock.int.test.ts` › 8 real processes (free and stale lock), edge cases ×3; `runtime.test.ts` › F75 ×4; `runSession.test.ts` › RUN_LOCKED | pass; the old code fails the stale-lock race 3/3 | Listing runs uses Deeraj's `listRuns` (a fake here) | **Verified** (lock); listing with the real store blocked (Deeraj) |
+| F76 | Heartbeat every 15 s (`heartbeat.json`), started with the run and always stopped; status counts from `state.json`; > 60 s ⇒ `stale: true` | `runSession.int.test.ts` › counts equal `state.json` from a second process, killed run ⇒ stale; `runSession.test.ts` › heartbeat stops; `runtime.test.ts` › F76 ×2 | pass | `state.json` is written by the test-only `FileMirrorStore`, not Deeraj's FileStateStore | Tested; real store **blocked (Deeraj)** |
+| F77 | SIGINT/SIGTERM/STOP file ⇒ stop launching, cancel Tirion, active tasks `interrupted` (also when a stage ignores the abort past the grace), flush, checkpoint, `session.stopped`, exit 0; second signal ⇒ 130; `resume` continues every recovered task | `runSession.int.test.ts` › STOP file from another process, real SIGTERM (Linux CI), killed run; `runSession.test.ts` › SIGTERM ×2; `engine.test.ts` › stop, grace, Gemini #1; `endToEnd.int.test.ts` › stop mid-repair | pass on Windows; the real-SIGTERM case runs only on Linux CI | `resume` with Deeraj's real RecoveryService; `rerun_verification` needs proposal C12; `flush` is Deeraj's | Tested; recovery **blocked (Deeraj)** |
+| F78 | Hard caps; `maxTasksPerRun`, `maxDurationMinutes`, `maxConcurrentTasks`, `maxAttempts`; Tirion supervisor timeout; per-call Omega deadline (`omega.maxRunDurationMs`) on every durable run, with `limit.exceeded`; cancel is not a timeout | `runtime.test.ts` › F78; `engine.test.ts` › F72/F78; `endToEnd.int.test.ts` › supervisor timeout; `omegaRuntime.test.ts` › deadline, cancel | pass | `commandTimeoutSec` is enforced by Deeraj's CommandRunner (passed through, not run here); live Tirion timeout | Tested; live **blocked** |
+
+**Counts:** Implemented 15/15. Tested 15/15. Verified 5/15 (F43, F44, F45, F73, F75) = 33 %. Every other
+row is held back only by the blocked item in its last column, not by missing orchestration code.
 
 Test fakes for other owners' services live only under `tests/fakes/` and never ship. No production adapter for persistence, retry policy or task registry exists in `src/`.
 
@@ -98,8 +112,16 @@ pnpm validate                                  # typecheck, lint, format, cycles
 NG_IT_OMEGA=1 OMEGA_MODEL=<vendor:model> <PROVIDER_KEY>=… pnpm test:live
 ```
 
-## 7. Not done yet
+## 7. Test runs
+
+- `pnpm validate` passed three times in a row on 2026-12-22. The CI runs on ubuntu-latest and
+  windows-latest are linked from PR #2.
+- Multi-process tests start real Node processes with `--experimental-transform-types` and
+  `tests/fixtures/register-ts.mjs`, which resolves `./x.js` to `./x.ts` before the build.
+
+## 8. Not done yet
 
 - Live runs: they need a model key, Node ≥ 22.18, and teammates' real modules (IC-2).
 - `docs/evidence/omega-trace/<runId>/events.jsonl` (deliverable 7) comes from the first live slice.
-- The CLI wiring (`nightguard run/status/stop/doctor`) is Agneay's. It calls `SessionManager`, `prepareRun`, `ShutdownController`, `Heartbeat` and `OmegaRuntimeFactory.probe`.
+- The CLI wiring (`nightguard run/status/stop/doctor`) is Agneay's. `nightguard run` calls `runSession`; `status` uses `StatusProvider`; `stop` uses `writeStopFile`; `doctor` uses `OmegaRuntimeFactory.probe`.
+- Resume across processes needs Deeraj's RecoveryService and FileStateStore. `WorkflowEngine.resume` is tested with a fake.

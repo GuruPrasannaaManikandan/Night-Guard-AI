@@ -23,6 +23,8 @@ Every change is **additive or type-compatible** unless marked ⚠.
 | C15 | **new** | Doc 03 §5 classification table | After `apply`, the engine makes every non-terminal task runnable: `retry_pending → queued` (attempt kept if interrupted from `assigned`); `verifying → retry_pending → queued`; leftover `interrupted` / `assigned` / `running` → `awaiting_human_review` (`not_reconciled_by_recovery`); `accepted` untouched | **Deeraj** | Doc 03 §5: add the post-`apply` states the engine expects. |
 | C16 | text only | F75 says the lock is `runs/.lock-<repositoryId>`; F74 says `runs/<runId>/pid`; F44 lists `role` in `AgentStatusRecord` | Lock at `.nightguard/locks/<repositoryId>.lock`, which **matches matrix §6 already**; `pid.json`; no `role` (matches §7.3) | All | Fix the F75, F74 and F44 rows in §13 and doc 01 §8. |
 | C17 | informational | — | `src/index.ts` package entry re-exports `contracts` and the orchestration public interface (doc 01 §5) | All | None; just so imports are known. |
+| C18 | **new** | Doc 04 §4.2: `nightguard run` "creates session, prints runId, starts WorkflowEngine" | `runSession(input): Promise<RunSessionOutcome>` and `exitCodeFor(error)`, exported from `src/orchestration/index.ts`; returns `{ state, runId, exitCode, error? }` | **Agneay** | Doc 04 §4.2: the CLI calls `runSession` for the foreground run and for `--internal-child`, and exits with its `exitCode` (doc 04 §4.1). |
+| C19 | **new** | §6.2 lists `locks/<repositoryId>.lock` | Also `locks/<id>.lock.<pid>.<rand>.tmp` (for a moment) and `locks/<id>.lock.break/` (only while a stale lock is broken) | All | §6.2: list both; `.nightguard/` is already gitignored. |
 
 ## Sign-off
 
@@ -30,7 +32,7 @@ Every change is **additive or type-compatible** unless marked ⚠.
 |---|---|---|
 | Deeraj | C1, C4, C5, C6, C9, C10, **C11**, **C12**, **C14**, **C15** | pending |
 | Chetan | C1, C3, C8, C9 | pending |
-| Agneay | C1, C2, C4, C7, C8, **C13** | pending |
+| Agneay | C1, C2, C4, C7, C8, **C13**, **C18** | pending |
 | Prasannaa | all (author) | proposed |
 
 The same decisions D1–D18 are also in the shared review doc (sign-off table with dropdowns).
