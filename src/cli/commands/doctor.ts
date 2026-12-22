@@ -206,7 +206,8 @@ export async function runDoctorChecks(
     const r = await sonar().getProject();
     return r.ok ? ['pass', `project ${r.value.key} (${r.value.name})`] : because(r.error);
   });
-  await check('sonar.scanner', techDebt, async () => {
+  // The scanner, Omega and Tirion take seconds each to start and do not depend on each other.
+  const scanner = check('sonar.scanner', techDebt, async () => {
     const { NodeCommandRunner } = await import('../../verification/CommandRunner.js');
     const dir = await mkdtemp(join(tmpdir(), 'ng-doctor-'));
     try {
@@ -224,12 +225,15 @@ export async function runDoctorChecks(
     import.meta.resolve('@future-agi/omega-core'); // throws when it is not installed
     return ['pass', '@future-agi/omega-core is installed'];
   });
-  await check('omega.model', techDebt, async () => {
+  const omega = check('omega.model', techDebt, async () => {
     if (deps.omegaProbe) {
       const r = await deps.omegaProbe.probe();
       return r.ok ? ['pass', r.value] : because(r.error);
     }
     if (!config) return noConfig;
+    // Loading Omega takes seconds, which is a long wait for being told that the key is missing.
+    if (config.omega.model.startsWith('openai:') && !env.OPENAI_API_KEY)
+      return missing(techDebt, 'OPENAI_API_KEY');
     const storeDir = await mkdtemp(join(tmpdir(), 'ng-doctor-'));
     try {
       const { model } = config.omega;
@@ -242,7 +246,8 @@ export async function runDoctorChecks(
     }
   });
 
-  if (only.has('tirion.binary') || only.has('tirion.auth')) {
+  const tirionChecks = async (): Promise<void> => {
+    if (!only.has('tirion.binary') && !only.has('tirion.auth')) return;
     const binary = config?.tirion.binary ?? 'tirion';
     const tirion = deps.tirionPreflight ?? new CliTirionAdapter({ binary, runsDir: tmpdir(), redactor });
     const pre = await tirion.preflight();
@@ -256,8 +261,10 @@ export async function runDoctorChecks(
         ? ['pass', 'TIRION_CREDENTIALS_JSON is set']
         : ['fail', 'Tirion has no model provider: run "tirion auth login" or set TIRION_CREDENTIALS_JSON'];
     });
-  }
-  return results;
+  };
+  await Promise.all([scanner, omega, tirionChecks()]);
+  const order = (r: DoctorCheckResult): number => ALL_DOCTOR_CHECK_IDS.indexOf(r.id as CheckId);
+  return results.sort((a, b) => order(a) - order(b));
 }
 
 export async function runDoctorCommand(o: DoctorCommandOptions, deps: CliDeps = {}): Promise<ExitCode> {

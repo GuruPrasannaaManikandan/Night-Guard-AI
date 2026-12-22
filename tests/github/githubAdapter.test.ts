@@ -113,6 +113,58 @@ describe('F02 & F16-F18 — GitHubAdapter', () => {
     expect(pushRes.value.push).toBe(true);
   });
 
+  it('findPullRequestByHead preserves PR body marker and prefers open PR over closed PR', async () => {
+    const markerBody = 'Verification passed.\n<!-- nightguard:task=t-0123456789abcdef -->';
+    const octokit = createFakeOctokit({
+      pulls: {
+        list: vi.fn().mockResolvedValue({
+          data: [
+            {
+              number: 11,
+              title: 'Old closed attempt',
+              body: 'old closed body',
+              head: { ref: 'nightguard/ng-1/sonar-01234567', sha: 'sha-old' },
+              base: { ref: 'main' },
+              user: { login: 'bot' },
+              state: 'closed',
+              draft: true,
+              merged_at: null,
+              updated_at: '2026-12-22T01:00:00.000Z',
+              html_url: 'https://github.com/acme/demo/pull/11',
+              created_at: '2026-12-22T01:00:00.000Z',
+            },
+            {
+              number: 12,
+              title: 'Active NightGuard PR',
+              body: markerBody,
+              head: { ref: 'nightguard/ng-1/sonar-01234567', sha: 'sha-new' },
+              base: { ref: 'main' },
+              user: { login: 'bot' },
+              state: 'open',
+              draft: true,
+              merged_at: null,
+              updated_at: '2026-12-22T01:05:00.000Z',
+              html_url: 'https://github.com/acme/demo/pull/12',
+              created_at: '2026-12-22T01:05:00.000Z',
+            },
+          ],
+        }),
+        get: vi.fn(),
+        create: vi.fn(),
+        update: vi.fn(),
+      },
+    });
+
+    const adapter = new OctokitGitHubAdapter({ owner: 'acme', repo: 'demo', octokit });
+    const res = await adapter.findPullRequestByHead('nightguard/ng-1/sonar-01234567');
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.value).not.toBeNull();
+    expect(res.value?.number).toBe(12);
+    expect(res.value?.state).toBe('open');
+    expect(res.value?.body).toBe(markerBody);
+  });
+
   it('returns GITHUB_NO_REMOTE when origin remote is missing or non-GitHub', async () => {
     const adapter = new OctokitGitHubAdapter({ octokit: createFakeOctokit() });
     const res = await adapter.getRepository({ ...baseCtx, remotes: [] });

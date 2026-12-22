@@ -144,7 +144,7 @@ const isEntrypoint = process.argv[1] && resolve(process.argv[1]) === resolve(fil
 if (isEntrypoint) {
   const runDir = process.argv[2];
   if (!runDir) {
-    console.error('Usage: tsx scripts/compare-report.ts <runDir>');
+    console.error('Usage: pnpm compare-report <runDir>');
     process.exit(2);
   }
   const result = compareReportWithRunDir(resolve(runDir));

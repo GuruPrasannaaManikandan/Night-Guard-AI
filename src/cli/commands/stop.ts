@@ -4,13 +4,18 @@ import { isPidAlive, stopFilePath, writeStopFile } from '../../orchestration/ind
 import type { CliDeps } from '../deps.js';
 import { EXIT_FAILED, EXIT_NOT_FOUND, EXIT_OK, type ExitCode } from '../exitCodes.js';
 import { resolveRunId } from '../runLocator.js';
-import { commandEnv, loadRun, reportFailure, runsDirOf, type GlobalOptions } from '../shared.js';
+import {
+  LIVE_SESSION_STATES,
+  commandEnv,
+  loadRun,
+  reportFailure,
+  runsDirOf,
+  type GlobalOptions,
+} from '../shared.js';
 
 export interface StopCommandOptions extends GlobalOptions {
   runId?: string;
 }
-
-const LIVE: readonly SessionState[] = ['starting', 'running', 'stopping', 'recovering'];
 
 export async function runStopCommand(o: StopCommandOptions, deps: CliDeps = {}): Promise<ExitCode> {
   const c = commandEnv(deps);
@@ -30,7 +35,8 @@ export async function runStopCommand(o: StopCommandOptions, deps: CliDeps = {}):
     return ok ? EXIT_OK : EXIT_FAILED;
   };
   const { state, host } = before.value.session;
-  if (!LIVE.includes(state)) return answer(true, state, `Run ${runId} is not running (${state}).`);
+  if (!LIVE_SESSION_STATES.includes(state))
+    return answer(true, state, `Run ${runId} is not running (${state}).`);
   if (!isPidAlive(host.pid))
     return answer(
       false,
@@ -42,7 +48,7 @@ export async function runStopCommand(o: StopCommandOptions, deps: CliDeps = {}):
   const timeoutMs = deps.stopTimeoutMs ?? 60_000;
   for (const end = Date.now() + timeoutMs; Date.now() < end;) {
     const now = await loadRun(runsDir, runId);
-    if (now.ok && !LIVE.includes(now.value.session.state))
+    if (now.ok && !LIVE_SESSION_STATES.includes(now.value.session.state))
       return answer(true, now.value.session.state, `Run ${runId} stopped (${now.value.session.state}).`);
     await new Promise((r) => setTimeout(r, deps.stopPollIntervalMs ?? 250));
   }

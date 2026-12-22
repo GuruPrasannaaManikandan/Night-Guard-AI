@@ -4,12 +4,16 @@ import { ConfigLoader } from '../config/index.js';
 import type { ConfigCliOverrides } from '../config/index.js';
 import type { NightGuardError, Result, RunId } from '../contracts/common.js';
 import type { NightGuardConfig } from '../contracts/config.js';
+import type { SessionState } from '../contracts/orchestration.js';
 import type { RunState } from '../contracts/persistence.js';
 import { exitCodeFor } from '../orchestration/index.js';
 import type { RunSessionOutcome } from '../orchestration/index.js';
 import { FileStateStore } from '../persistence/FileStateStore.js';
 import { defaultCliIo, type CliDeps, type CliIo } from './deps.js';
 import { EXIT_SIGINT, type ExitCode } from './exitCodes.js';
+
+/** States of a session whose process should be alive. */
+export const LIVE_SESSION_STATES: readonly SessionState[] = ['starting', 'running', 'stopping', 'recovering'];
 
 export interface GlobalOptions {
   configPath?: string;

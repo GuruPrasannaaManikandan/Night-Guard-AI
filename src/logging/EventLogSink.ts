@@ -1,8 +1,8 @@
 import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { AgentId, EventBus, EventType, ExecutionEvent, RunId, TaskId } from '../contracts/index.js';
+import type { AgentId, EventBus, EventType, ExecutionEvent, RunId, WorkItemId } from '../contracts/index.js';
 import { formatEventHuman } from './humanFormat.js';
-import type { Logger } from './Logger.js';
+import { reportError, type Logger } from './Logger.js';
 import { defaultRedactor, type Redactor } from './Redactor.js';
 
 export interface EventLogSinkOptions {
@@ -15,14 +15,14 @@ export interface EventLogSinkOptions {
 }
 
 export interface OmegaHookCallbacks {
-  onAgentStart(info: { agentId: AgentId; taskId?: TaskId; stage?: string }): void;
+  onAgentStart(info: { agentId: AgentId; taskId?: WorkItemId; stage?: string }): void;
   onAgentEnd(info: {
     agentId: AgentId;
-    taskId?: TaskId;
+    taskId?: WorkItemId;
     status: 'succeeded' | 'failed';
     durationMs?: number;
   }): void;
-  onHandoff(info: { from: AgentId; to: AgentId; taskId: TaskId; outputRef?: string }): void;
+  onHandoff(info: { from: AgentId; to: AgentId; taskId: WorkItemId; outputRef?: string }): void;
 }
 
 const DEFAULT_MAX_LOG_MB = 50;
@@ -35,6 +35,7 @@ export class EventLogSink {
   private readonly maxLogFileBytes: number;
   private readonly redactor: Redactor;
   private unsubscribe?: () => void;
+  private rotationFailed = false;
 
   constructor(options: EventLogSinkOptions) {
     if (!options.runId || options.runId.trim().length === 0) {
@@ -137,7 +138,7 @@ export class EventLogSink {
     type: EventType,
     fields: {
       agentId?: AgentId;
-      taskId?: TaskId;
+      taskId?: WorkItemId;
       status?: ExecutionEvent['status'];
       durationMs?: number;
       data: Record<string, unknown>;
@@ -189,8 +190,11 @@ export class EventLogSink {
     }
     try {
       renameSync(this.humanLogPath, join(this.runDir, `night-shift.${n}.log`));
-    } catch {
-      // another process has the file open (Windows): keep appending to it
+    } catch (e) {
+      // Another process has the file open (Windows): keep appending to it. Said once, not at every line.
+      if (!this.rotationFailed)
+        reportError(e, this.logger, { component: 'logging/EventLogSink', operation: 'rotate' });
+      this.rotationFailed = true;
     }
   }
 }

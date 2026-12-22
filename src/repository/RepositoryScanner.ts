@@ -142,14 +142,19 @@ export function detectPackageJsonCommands(rootPath: string): { build?: string; t
   if (!existsSync(pkgPath)) return {};
   try {
     const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      packageManager?: string;
       scripts?: Record<string, string>;
     };
+    const isPnpm =
+      existsSync(join(rootPath, 'pnpm-lock.yaml')) ||
+      (typeof parsed.packageManager === 'string' && parsed.packageManager.startsWith('pnpm@'));
+    const runner = isPnpm ? 'pnpm' : 'npm';
     const detected: { build?: string; test?: string } = {};
     if (parsed.scripts && typeof parsed.scripts['build'] === 'string' && parsed.scripts['build'].trim()) {
-      detected.build = 'npm run build';
+      detected.build = `${runner} run build`;
     }
     if (parsed.scripts && typeof parsed.scripts['test'] === 'string' && parsed.scripts['test'].trim()) {
-      detected.test = 'npm test';
+      detected.test = `${runner} test`;
     }
     return detected;
   } catch {

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { NightGuardConfig } from '../contracts/config.js';
+import { HARD_CAPS, type NightGuardConfig } from '../contracts/config.js';
 import { DEFAULT_CONFIG, DEFAULT_EXCLUDES, DEFAULT_PROTECTED_PATHS } from './defaults.js';
 
 const SHELL_METACHAR_REGEX = /[;|&><$`]/;
@@ -75,7 +75,12 @@ export const TirionConfigSchema = z
         error: 'Must be "fail-on-ask" or "allow-and-record" ("auto-approve-ask" is forbidden for safety).',
       })
       .default(DEFAULT_CONFIG.tirion.permissionMode),
-    timeoutSec: z.number().int().min(10).max(3600).default(DEFAULT_CONFIG.tirion.timeoutSec),
+    timeoutSec: z
+      .number()
+      .int()
+      .min(10)
+      .max(HARD_CAPS.tirionTimeoutSec)
+      .default(DEFAULT_CONFIG.tirion.timeoutSec),
     maxModelRequests: z.number().int().min(1).max(500).default(DEFAULT_CONFIG.tirion.maxModelRequests),
     extraArgs: z.array(z.string()).default([]),
   })
@@ -107,10 +112,30 @@ export const VerificationConfigSchema = z
 
 export const ExecutionLimitsSchema = z
   .object({
-    maxConcurrentTasks: z.number().int().min(1).max(3).default(DEFAULT_CONFIG.limits.maxConcurrentTasks),
-    maxTasksPerRun: z.number().int().min(1).max(100).default(DEFAULT_CONFIG.limits.maxTasksPerRun),
-    maxAttempts: z.number().int().min(1).max(5).default(DEFAULT_CONFIG.limits.maxAttempts),
-    maxDurationMinutes: z.number().int().min(1).max(720).default(DEFAULT_CONFIG.limits.maxDurationMinutes),
+    maxConcurrentTasks: z
+      .number()
+      .int()
+      .min(1)
+      .max(HARD_CAPS.maxConcurrentTasks)
+      .default(DEFAULT_CONFIG.limits.maxConcurrentTasks),
+    maxTasksPerRun: z
+      .number()
+      .int()
+      .min(1)
+      .max(HARD_CAPS.maxTasksPerRun)
+      .default(DEFAULT_CONFIG.limits.maxTasksPerRun),
+    maxAttempts: z
+      .number()
+      .int()
+      .min(1)
+      .max(HARD_CAPS.maxAttempts)
+      .default(DEFAULT_CONFIG.limits.maxAttempts),
+    maxDurationMinutes: z
+      .number()
+      .int()
+      .min(1)
+      .max(HARD_CAPS.maxDurationMinutes)
+      .default(DEFAULT_CONFIG.limits.maxDurationMinutes),
     rediscoverEveryMinutes: z
       .number()
       .int()

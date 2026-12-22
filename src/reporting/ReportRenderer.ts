@@ -2,6 +2,7 @@ import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EventBus, MorningReport, Result } from '../contracts/index.js';
 import { fail, makeError, ok } from '../core/errors.js';
+import { defaultRedactor, type Redactor } from '../logging/Redactor.js';
 import { REPORT_INPUTS } from './ReportBuilder.js';
 import { renderHtml } from './renderHtml.js';
 import { renderJson } from './renderJson.js';
@@ -33,6 +34,8 @@ export interface ReportRendererOptions {
   /** Named next to the reporter agent's paragraph. */
   model?: string;
   eventBus?: EventBus;
+  /** The paragraph is a model's text: secrets are removed before it is written. */
+  redactor?: Redactor;
 }
 
 export class ReportRenderer {
@@ -42,11 +45,16 @@ export class ReportRenderer {
    * Orchestration's port (C13): all formats into the run directory. The reporter agent's paragraph is stored,
    * so a report that is generated again later still has it.
    */
-  async renderAll(report: MorningReport, narrative?: string): Promise<Result<string[]>> {
+  async renderAll(
+    report: MorningReport,
+    narrative?: string | MorningReport['narrative'],
+  ): Promise<Result<string[]>> {
     const outDir = join(this.o.runsDir ?? 'runs', report.runId);
-    const text = narrative?.trim();
+    const given = typeof narrative === 'string' ? { text: narrative } : narrative;
+    const text = (this.o.redactor ?? defaultRedactor).redact(given?.text ?? '').trim();
+    const model = this.o.model ?? 'unknown';
     const full: MorningReport = text
-      ? { ...report, narrative: { text, generatedBy: 'reporter-agent', model: this.o.model ?? 'unknown' } }
+      ? { ...report, narrative: { generatedBy: 'reporter-agent', model, ...given, text } }
       : report;
     const written = await this.render(full, {
       format: 'all',

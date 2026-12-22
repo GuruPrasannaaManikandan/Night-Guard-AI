@@ -2,8 +2,12 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execa } from 'execa';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { ALL_DOCTOR_CHECK_IDS } from '../../src/cli/commands/doctor.js';
+import { runStartCommand } from '../../src/cli/commands/run.js';
 import { STATE_SCHEMA_VERSION, type RunState } from '../../src/contracts/index.js';
+import { fail, makeError, ok } from '../../src/core/errors.js';
+import type { GitHubAdapter } from '../../src/integrations/github/index.js';
 import { ExecaGit } from '../../src/repository/git.js';
 import build, { nodeArgs } from '../helpers/build.js';
 
@@ -41,6 +45,16 @@ async function initTempGitRepo(dir: string): Promise<string> {
   await git.run(dir, ['add', '.']);
   await git.run(dir, ['commit', '-m', 'init']);
   return (await git.revParse(dir, ['HEAD'])).stdout.trim();
+}
+
+/** A configuration that needs no remote and does not ask GitHub for existing pull requests. */
+function writeConfig(dir: string, extra: Record<string, unknown> = {}): void {
+  const config = {
+    repository: { path: '.', defaultBranchOverride: 'main' },
+    github: { createPullRequests: false },
+    ...extra,
+  };
+  writeFileSync(join(dir, 'nightguard.config.json'), JSON.stringify(config), 'utf8');
 }
 
 function writeSampleRun(
@@ -216,102 +230,179 @@ describe('F88-F95 — CLI end-to-end tests via node dist/cli.js', () => {
     expect(failReport.checks[0].status).toBe('fail');
   });
 
-  it('F90: run rejects --cron (P2, exit 2) and failed prerequisites (exit 3); the rest is in tests/e2e', async () => {
+  it('F90: run rejects --cron (P2, exit 2)', async () => {
+    const r = await runCli(['run', '--cron', '0 2 * * *'], { cwd: createTempDir('ng-cli-cron-') });
+    expect(r.exitCode).toBe(2);
+    expect(r.stderr).toContain('not implemented (P2)');
+  });
+
+  it('F90: failed prerequisites stop a run before anything is written (exit 3)', async () => {
     const dir = createTempDir('ng-cli-run-');
     await initTempGitRepo(dir);
-    await runCli(['init', '--repo', '.'], { cwd: dir });
-    const cfgPath = join(dir, 'nightguard.config.json');
-    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
-    cfg.repository.defaultBranchOverride = 'main';
-    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8');
-
-    // Deferred --cron exits 2
-    const cronRes = await runCli(['run', '--cron', '0 2 * * *'], { cwd: dir });
-    expect(cronRes.exitCode).toBe(2);
-    expect(cronRes.stderr).toContain('not implemented (P2)');
-
-    // Failed prereqs (no tokens, not dry-run) exits 3 with NO state written
-    const failPrereq = await runCli(['run'], { cwd: dir });
-    expect(failPrereq.exitCode).toBe(3);
+    writeConfig(dir, { github: { createPullRequests: true } });
+    const r = await runCli(['run'], { cwd: dir });
+    expect(r.exitCode).toBe(3);
+    // in the order of the list, whichever check finishes first
+    const failed = [...r.stderr.matchAll(/^ {2}([a-z.]+):/gm)].map((m) => m[1] as string);
+    expect(failed).toEqual(ALL_DOCTOR_CHECK_IDS.filter((id) => failed.includes(id)));
+    expect(failed).toContain('sonar.auth');
     expect(existsSync(join(dir, 'runs'))).toBe(false);
   });
 
-  it('F91, F92, F93, F94 & stop: status, logs, resume, report, stop cover exit codes 0, 1, 2, 4, 5', async () => {
-    const dir = createTempDir('ng-cli-ops-');
-    const runsDir = join(dir, 'runs');
+  describe('commands on a stored run', () => {
     const runId = 'ng-20261222-013005-a1b2c3';
-    const baseSha = await initTempGitRepo(dir);
-    await runCli(['init', '--repo', '.'], { cwd: dir });
-    const cfgPath = join(dir, 'nightguard.config.json');
-    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
-    cfg.repository.defaultBranchOverride = 'main';
-    cfg.github = { createPullRequests: false }; // else the plan asks GitHub for existing pull requests
-    writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
-    const runDir = writeSampleRun(runsDir, runId, { state: 'interrupted', endedAt: undefined, baseSha });
-
-    // Status valid (exit 0)
-    const statusOk = await runCli(['status', '--run-id', runId, '--json'], { cwd: dir });
-    expect(statusOk.exitCode).toBe(0);
-    const statusData = JSON.parse(statusOk.stdout);
-    expect(statusData.runId).toBe(runId);
-    expect(statusData.state).toBe('interrupted');
-
-    // Status unknown runId (exit 4)
-    const statusMissing = await runCli(['status', '--run-id', 'ng-does-not-exist'], { cwd: dir });
-    expect(statusMissing.exitCode).toBe(4);
-
-    // Logs filtered by level=error and task (exit 0)
-    const logsOk = await runCli(
-      ['logs', '--run-id', runId, '--level', 'error', '--task', 't-1111111111111111'],
-      { cwd: dir },
-    );
-    expect(logsOk.exitCode).toBe(0);
-    expect(logsOk.stdout).toContain('TIRION_TIMEOUT');
-    expect(logsOk.stdout).not.toContain('session.started');
-
-    // Logs missing run (exit 4)
-    const logsMissing = await runCli(['logs', '--run-id', 'ng-missing'], { cwd: dir });
-    expect(logsMissing.exitCode).toBe(4);
-
-    // Resume missing --run-id (exit 2)
-    const resumeNoArg = await runCli(['resume'], { cwd: dir });
-    expect(resumeNoArg.exitCode).toBe(2);
-
-    // Resume --dry-run (exit 0)
-    const resumeDry = await runCli(['resume', '--run-id', runId, '--dry-run', '--json'], { cwd: dir });
-    expect(resumeDry.exitCode).toBe(0);
-    const resumeData = JSON.parse(resumeDry.stdout);
-    expect(resumeData.recovery.toResume).toHaveLength(1);
-
-    // Report all formats (exit 0)
-    const repOk = await runCli(['report', '--run-id', runId, '--format', 'all', '--json'], { cwd: dir });
-    expect(repOk.exitCode).toBe(0);
-    expect(existsSync(join(runDir, 'report.md'))).toBe(true);
-    expect(existsSync(join(runDir, 'report.json'))).toBe(true);
-    expect(existsSync(join(runDir, 'report.html'))).toBe(true);
-
-    // Report to an invalid file-as-dir path -> REPORT_WRITE_FAILED (exit 1)
-    const blockerFile = join(dir, 'not-a-directory');
-    writeFileSync(blockerFile, 'file', 'utf8');
-    const repWriteFail = await runCli(['report', '--run-id', runId, '--out', blockerFile], { cwd: dir });
-    expect(repWriteFail.exitCode).toBe(1);
-
-    // Stop on a completed run has nothing to do: exit 0, and no STOP file that a later resume would obey
-    const completedRunId = 'ng-20261222-020000-ffffff';
-    const completedDir = writeSampleRun(runsDir, completedRunId, { state: 'completed' });
-    const stopOk = await runCli(['stop', '--run-id', completedRunId], { cwd: dir });
-    expect(stopOk.exitCode).toBe(0);
-    expect(existsSync(join(completedDir, 'STOP'))).toBe(false);
-
-    // Corrupt state.json -> exit 5 on status, resume, and report
     const corruptId = 'ng-20261222-030000-badbad';
-    const corruptDir = join(runsDir, corruptId);
-    mkdirSync(corruptDir, { recursive: true });
-    writeFileSync(join(corruptDir, 'state.json'), '{ corrupt json', 'utf8');
+    let dir: string;
+    let runsDir: string;
+    let runDir: string;
+    let baseSha: string;
 
-    expect((await runCli(['status', '--run-id', corruptId], { cwd: dir })).exitCode).toBe(5);
-    expect((await runCli(['resume', '--run-id', corruptId, '--dry-run'], { cwd: dir })).exitCode).toBe(5);
-    expect((await runCli(['report', '--run-id', corruptId], { cwd: dir })).exitCode).toBe(5);
+    beforeEach(async () => {
+      dir = createTempDir('ng-cli-ops-');
+      runsDir = join(dir, 'runs');
+      baseSha = await initTempGitRepo(dir);
+      writeConfig(dir);
+      runDir = writeSampleRun(runsDir, runId, { state: 'interrupted', endedAt: undefined, baseSha });
+      mkdirSync(join(runsDir, corruptId), { recursive: true });
+      writeFileSync(join(runsDir, corruptId, 'state.json'), '{ corrupt json', 'utf8');
+    });
+
+    it('F91: status shows the state (0), an unknown run (4) and a corrupt state (5)', async () => {
+      const [found, missing, corrupt] = await Promise.all([
+        runCli(['status', '--run-id', runId, '--json'], { cwd: dir }),
+        runCli(['status', '--run-id', 'ng-does-not-exist'], { cwd: dir }),
+        runCli(['status', '--run-id', corruptId], { cwd: dir }),
+      ]);
+      expect(found.exitCode).toBe(0);
+      expect(JSON.parse(found.stdout)).toMatchObject({ runId, state: 'interrupted' });
+      expect([missing.exitCode, corrupt.exitCode]).toEqual([4, 5]);
+    });
+
+    it('F92: logs filters by level and task (0) and knows an unknown run (4)', async () => {
+      const [found, missing] = await Promise.all([
+        runCli(['logs', '--run-id', runId, '--level', 'error', '--task', 't-1111111111111111'], { cwd: dir }),
+        runCli(['logs', '--run-id', 'ng-missing'], { cwd: dir }),
+      ]);
+      expect(found.exitCode).toBe(0);
+      expect(found.stdout).toContain('TIRION_TIMEOUT');
+      expect(found.stdout).not.toContain('session.started');
+      expect(missing.exitCode).toBe(4);
+    });
+
+    it('F93: resume needs --run-id (2), plans with --dry-run (0), refuses a corrupt state (5)', async () => {
+      const [noId, plan, corrupt] = await Promise.all([
+        runCli(['resume'], { cwd: dir }),
+        runCli(['resume', '--run-id', runId, '--dry-run', '--json'], { cwd: dir }),
+        runCli(['resume', '--run-id', corruptId, '--dry-run'], { cwd: dir }),
+      ]);
+      expect(noId.exitCode).toBe(2);
+      expect(plan.exitCode, plan.stderr).toBe(0);
+      expect(JSON.parse(plan.stdout).recovery.toResume).toHaveLength(1);
+      expect(corrupt.exitCode).toBe(5);
+    });
+
+    it('F93: resume --dry-run refuses a run that is still working (6) and leaves it alone', async () => {
+      const activeId = 'ng-20261222-040000-aaaaaa';
+      const host = { hostname: 'test-host', pid: process.pid, platform: 'linux' as const, node: '24.15.0' };
+      const active = writeSampleRun(runsDir, activeId, {
+        state: 'running',
+        endedAt: undefined,
+        baseSha,
+        host,
+      });
+      const before = readFileSync(join(active, 'state.json'), 'utf8');
+      const r = await runCli(['resume', '--run-id', activeId, '--dry-run'], { cwd: dir });
+      expect(r.exitCode, r.stderr).toBe(6);
+      expect(r.stderr).toContain('RUN_LOCKED');
+      expect(readFileSync(join(active, 'state.json'), 'utf8')).toBe(before);
+    });
+
+    it('F94: report writes every format (0), fails on a bad --out (1) and a corrupt state (5)', async () => {
+      const blocker = join(dir, 'not-a-directory');
+      writeFileSync(blocker, 'file', 'utf8');
+      const [all, unwritable, corrupt] = await Promise.all([
+        runCli(['report', '--run-id', runId, '--format', 'all', '--json'], { cwd: dir }),
+        runCli(['report', '--run-id', runId, '--out', blocker], { cwd: dir }),
+        runCli(['report', '--run-id', corruptId], { cwd: dir }),
+      ]);
+      expect(all.exitCode).toBe(0);
+      for (const f of ['report.md', 'report.json', 'report.html'])
+        expect(existsSync(join(runDir, f))).toBe(true);
+      expect([unwritable.exitCode, corrupt.exitCode]).toEqual([1, 5]);
+    });
+
+    it('stop has nothing to do for a finished run: 0, and no STOP file that a later resume would obey', async () => {
+      const completedId = 'ng-20261222-020000-ffffff';
+      const completed = writeSampleRun(runsDir, completedId, { state: 'completed' });
+      const r = await runCli(['stop', '--run-id', completedId], { cwd: dir });
+      expect(r.exitCode).toBe(0);
+      expect(existsSync(join(completed, 'STOP'))).toBe(false);
+    });
+
+    it('every command finds the runs where logging.runsDir says they are', async () => {
+      writeConfig(dir, { logging: { runsDir: 'elsewhere' } });
+      const id = 'ng-20261222-050000-bbbbbb';
+      writeSampleRun(join(dir, 'elsewhere'), id, { state: 'completed' });
+      const codes = await Promise.all(
+        [
+          ['status', '--run-id', id],
+          ['logs', '--run-id', id],
+          ['stop', '--run-id', id],
+          ['report', '--run-id', id, '--format', 'json'],
+        ].map(async (args) => (await runCli(args, { cwd: dir })).exitCode),
+      );
+      expect(codes).toEqual([0, 0, 0, 0]);
+    });
+  });
+
+  it('F90: a --start-at without a time zone and an unknown default branch start nothing (exit 3)', async () => {
+    const dir = createTempDir('ng-cli-start-');
+    await initTempGitRepo(dir);
+    writeConfig(dir, { repository: { path: '.' } }); // no remote and no override: the branch is unknown
+    const [naive, noBranch] = await Promise.all([
+      runCli(['run', '--start-at', '2099-01-01T00:00:00'], { cwd: dir }),
+      runCli(['run', '--workflows', 'flaky_tests'], { cwd: dir }),
+    ]);
+    expect(naive.exitCode).toBe(3);
+    expect(naive.stderr).toContain('CONFIG_INVALID');
+    expect(noBranch.exitCode).toBe(3);
+    expect(noBranch.stdout).not.toContain('started');
+    expect(existsSync(join(dir, 'runs'))).toBe(false);
+  });
+
+  it('F16: when GitHub fails during PR monitoring the run fails with exit 1', async () => {
+    const dir = createTempDir('ng-cli-prmon-');
+    await initTempGitRepo(dir);
+    writeConfig(dir);
+    const unavailable = (op: string) => fail(makeError('GITHUB_UNAVAILABLE', 'GitHub 502', 'test', op));
+    const github = {
+      getRepository: async () =>
+        ok({
+          owner: 'acme',
+          name: 'demo',
+          fullName: 'acme/demo',
+          defaultBranch: 'main',
+          private: false,
+          htmlUrl: 'https://github.com/acme/demo',
+        }),
+      listPullRequests: async () => unavailable('listPullRequests'),
+    } as unknown as GitHubAdapter;
+    const out: string[] = [];
+    const code = await runStartCommand(
+      { workflows: 'pr_monitoring', json: true },
+      {
+        cwd: dir,
+        env: {},
+        io: { stdout: (l) => out.push(l), stderr: (l) => out.push(l) },
+        doctorRunner: async () => [],
+        githubAdapterFactory: () => github,
+      },
+    );
+    expect(code, out.join('\n')).toBe(1);
+    const { runId } = JSON.parse(out[0]!) as { runId: string };
+    const state = JSON.parse(readFileSync(join(dir, 'runs', runId, 'state.json'), 'utf8')) as RunState;
+    expect(state.workflows.find((w) => w.kind === 'pr_monitoring')?.state).toBe('failed');
+    expect(state.session.state).not.toBe('running');
   });
 
   it('finds the runs when the configuration is missing and NIGHTGUARD_RUNS_DIR is set but empty', async () => {

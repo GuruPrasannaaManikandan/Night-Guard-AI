@@ -88,7 +88,7 @@ const isEntrypoint = process.argv[1] && resolve(process.argv[1]) === resolve(fil
 if (isEntrypoint) {
   const target = process.argv[2];
   if (!target) {
-    console.error('Usage: tsx scripts/validate-logs.ts <path/to/nightguard.jsonl>');
+    console.error('Usage: pnpm validate-logs <path/to/nightguard.jsonl>');
     process.exit(2);
   }
   const result = validateLogFile(resolve(target));

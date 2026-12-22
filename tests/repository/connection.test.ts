@@ -1,7 +1,7 @@
 import { mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { dirname, join, resolve } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ExecaGit } from '../../src/repository/git.js';
 import { LocalRepositoryAdapter } from '../../src/repository/RepositoryAdapter.js';
 
@@ -14,6 +14,7 @@ function createTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
@@ -74,6 +75,8 @@ describe('F01 — RepositoryAdapter.connect', () => {
     writeFileSync(file, 'hello', 'utf8');
     const mtimeBefore = statSync(file).mtimeMs;
 
+    // The home directory, and so the temporary one on Windows, may itself be in a repository.
+    vi.stubEnv('GIT_CEILING_DIRECTORIES', dirname(plainDir));
     const adapter = new LocalRepositoryAdapter(git);
     const res = await adapter.connect(plainDir);
 

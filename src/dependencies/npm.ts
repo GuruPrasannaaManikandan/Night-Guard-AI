@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { z } from 'zod';
 import type { Result } from '../contracts/common.js';
 import { fail, makeError, ok } from '../core/errors.js';
+import { minimalEnv } from '../verification/CommandRunner.js';
 import type { OutdatedRecord, VulnerabilityFinding } from './types.js';
 
 const C = 'dependencies/npm';
@@ -16,7 +17,8 @@ export const runNpm: NpmRunner = (cwd, args) =>
     execFile(
       cmd as string,
       argv as string[],
-      { cwd, timeout: 120_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true },
+      // The target's own .npmrc may name any registry and put ${VARIABLES} in its address: npm gets no tokens.
+      { cwd, env: minimalEnv(), timeout: 120_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true },
       (err, stdout) => done({ exitCode: err ? (typeof err.code === 'number' ? err.code : -1) : 0, stdout }),
     );
   });

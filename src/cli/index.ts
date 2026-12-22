@@ -1,16 +1,10 @@
 import { Command, CommanderError, Option } from 'commander';
 import { loadDotEnv } from '../config/index.js';
-import { runConfigShowCommand } from './commands/config.js';
-import { runDoctorCommand } from './commands/doctor.js';
-import { runInitCommand } from './commands/init.js';
-import { runLogsCommand } from './commands/logs.js';
-import { runReportCommand } from './commands/report.js';
-import { runResumeCommand } from './commands/resume.js';
-import { runStartCommand } from './commands/run.js';
-import { runStatusCommand } from './commands/status.js';
-import { runStopCommand } from './commands/stop.js';
 import { defaultCliIo, type CliDeps } from './deps.js';
 import { EXIT_OK, EXIT_USAGE, type ExitCode } from './exitCodes.js';
+
+// Each command loads its own modules when it is used: loading all of them (Omega, Octokit, the scanner, Ajv)
+// takes over a second, and `status`, `stop` and `logs` need none of them.
 
 export interface GlobalCliOptions {
   config?: string;
@@ -65,6 +59,7 @@ export function createProgram(deps: CliDeps = {}): {
     .option('--yes', 'Accept defaults without prompting')
     .action(async (cmdOpts: { repo?: string; force?: boolean; yes?: boolean }) => {
       const g = globals();
+      const { runInitCommand } = await import('./commands/init.js');
       exitCode = await runInitCommand(
         {
           repo: cmdOpts.repo,
@@ -84,6 +79,7 @@ export function createProgram(deps: CliDeps = {}): {
     .option('--json', 'Emit JSON report')
     .action(async (cmdOpts: { only?: string; json?: boolean }) => {
       const g = globals();
+      const { runDoctorCommand } = await import('./commands/doctor.js');
       exitCode = await runDoctorCommand(
         {
           only: cmdOpts.only,
@@ -129,6 +125,7 @@ export function createProgram(deps: CliDeps = {}): {
         json?: boolean;
       }) => {
         const g = globals();
+        const { runStartCommand } = await import('./commands/run.js');
         exitCode = await runStartCommand(
           {
             ...cmdOpts,
@@ -151,6 +148,7 @@ export function createProgram(deps: CliDeps = {}): {
     .option('--json', 'Emit JSON output')
     .action(async (cmdOpts: { runId?: string; history?: boolean; watch?: boolean; json?: boolean }) => {
       const g = globals();
+      const { runStatusCommand } = await import('./commands/status.js');
       exitCode = await runStatusCommand(
         {
           runId: cmdOpts.runId,
@@ -185,6 +183,7 @@ export function createProgram(deps: CliDeps = {}): {
         json?: boolean;
       }) => {
         const g = globals();
+        const { runLogsCommand } = await import('./commands/logs.js');
         exitCode = await runLogsCommand(
           {
             ...cmdOpts,
@@ -214,6 +213,7 @@ export function createProgram(deps: CliDeps = {}): {
         json?: boolean;
       }) => {
         const g = globals();
+        const { runResumeCommand } = await import('./commands/resume.js');
         exitCode = await runResumeCommand(
           {
             ...cmdOpts,
@@ -238,6 +238,7 @@ export function createProgram(deps: CliDeps = {}): {
     .action(
       async (cmdOpts: { runId?: string; format?: string; out?: string; open?: boolean; json?: boolean }) => {
         const g = globals();
+        const { runReportCommand } = await import('./commands/report.js');
         exitCode = await runReportCommand(
           {
             runId: cmdOpts.runId,
@@ -260,6 +261,7 @@ export function createProgram(deps: CliDeps = {}): {
     .option('--json', 'Emit JSON output')
     .action(async (cmdOpts: { runId?: string; json?: boolean }) => {
       const g = globals();
+      const { runStopCommand } = await import('./commands/stop.js');
       exitCode = await runStopCommand(
         {
           runId: cmdOpts.runId,
@@ -278,6 +280,7 @@ export function createProgram(deps: CliDeps = {}): {
     .option('--json', 'Emit JSON output')
     .action(async (cmdOpts: { json?: boolean }) => {
       const g = globals();
+      const { runConfigShowCommand } = await import('./commands/config.js');
       exitCode = await runConfigShowCommand(
         {
           configPath: g.config,
@@ -313,18 +316,3 @@ export async function main(argv: string[] = process.argv, deps: CliDeps = {}): P
 
 export * from './exitCodes.js';
 export * from './deps.js';
-export { runInitCommand } from './commands/init.js';
-export {
-  runDoctorCommand,
-  runDoctorChecks,
-  ALL_DOCTOR_CHECK_IDS,
-  type DoctorCheckResult,
-  type DoctorReport,
-} from './commands/doctor.js';
-export { runStartCommand } from './commands/run.js';
-export { runStatusCommand, buildRunStatus } from './commands/status.js';
-export { runLogsCommand } from './commands/logs.js';
-export { runResumeCommand } from './commands/resume.js';
-export { runReportCommand } from './commands/report.js';
-export { runStopCommand } from './commands/stop.js';
-export { runConfigShowCommand } from './commands/config.js';

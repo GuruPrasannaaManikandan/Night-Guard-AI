@@ -385,7 +385,8 @@ export class OctokitGitHubAdapter implements GitHubAdapter {
         per_page: 10,
       });
 
-      const match = data[0];
+      // A closed pull request of the same branch must not hide the open one.
+      const match = data.find((p) => p.state === 'open') ?? data[0];
       if (!match) return ok(null);
 
       return ok({
@@ -452,7 +453,7 @@ export class OctokitGitHubAdapter implements GitHubAdapter {
             `Refusing to close PR #${number}: head branch "${pr.head.ref}" does not start with "nightguard/".`,
             'integrations/github',
             'closePullRequest',
-            { details: { number, head: pr.head.ref } },
+            { details: { number, head: pr.head.ref, safetyViolation: true } },
           ),
         );
       }
@@ -492,6 +493,7 @@ export class OctokitGitHubAdapter implements GitHubAdapter {
         .map((pr): PullRequestRecord => ({
           number: pr.number,
           title: pr.title,
+          body: pr.body ?? '',
           head: pr.head.ref,
           base: pr.base.ref,
           author: pr.user?.login ?? 'unknown',

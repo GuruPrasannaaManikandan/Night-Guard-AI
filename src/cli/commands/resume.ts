@@ -6,12 +6,14 @@ import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { RecoveryRecord } from '../../contracts/persistence.js';
-import { resumeSession, spawnDetached } from '../../orchestration/index.js';
+import { makeError } from '../../core/errors.js';
+import { isPidAlive, resumeSession, spawnDetached } from '../../orchestration/index.js';
 import { FileStateStore } from '../../persistence/FileStateStore.js';
 import { composeRun, openTarget } from '../compose.js';
 import type { CliDeps, CliIo } from '../deps.js';
 import { EXIT_CONFIG_OR_PREREQ, EXIT_FAILED, EXIT_OK, EXIT_USAGE, type ExitCode } from '../exitCodes.js';
 import {
+  LIVE_SESSION_STATES,
   commandEnv,
   loadConfig,
   loadRun,
@@ -56,6 +58,24 @@ export async function runResumeCommand(o: ResumeCommandOptions, deps: CliDeps = 
   const state = await loadRun(runsDir, runId);
   // A corrupt state may be rebuilt from a checkpoint; that is for the recovery plan to decide.
   if (!state.ok && state.error.code !== 'STATE_CORRUPT') return reportFailure(io, state.error, o.json);
+
+  // The plan of a run that is still working would call its running tasks interrupted. A real resume gets the
+  // same answer from the lock.
+  if (o.dryRun && state.ok) {
+    const { state: now, host } = state.value.session;
+    if (LIVE_SESSION_STATES.includes(now) && isPidAlive(host.pid))
+      return reportFailure(
+        io,
+        makeError(
+          'RUN_LOCKED',
+          `Run ${runId} is still ${now} (pid ${host.pid}); there is nothing to recover.`,
+          'cli/resume',
+          'plan',
+          { runId },
+        ),
+        o.json,
+      );
+  }
 
   const loaded = loadConfig(c, o);
   if (!loaded.ok) return reportFailure(io, loaded.error, o.json);

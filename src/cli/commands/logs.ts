@@ -232,8 +232,10 @@ export async function runLogsCommand(options: LogsCommandOptions, deps: CliDeps 
       const complete = added.lastIndexOf(10) + 1;
       emitChunk(added.subarray(0, complete).toString('utf8'));
       offset += complete;
-    } catch {
-      // between the rename and the first line of the new file
+    } catch (e) {
+      // Between the rename and the first line of the new file there is no log; anything else is worth a line.
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT')
+        reportError(e, undefined, { component: 'cli/logs', operation: 'follow', details: { targetPath } });
     }
   }
   return EXIT_SIGINT;

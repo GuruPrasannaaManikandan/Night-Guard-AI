@@ -439,6 +439,14 @@ describe('F83-F87 & X-12 — TaskSummary, ReportBuilder, Renderers, and compare-
     expect((await renderer.renderAll(again.value)).ok).toBe(true);
     expect(readFileSync(join(runDir, 'report.md'), 'utf8')).toContain('A quiet night.');
     expect(readFileSync(join(runDir, 'report.md'), 'utf8')).toContain('s::t');
+
+    // C13: the narrative object is accepted as well, and a secret in the model's text is not written
+    const text = 'Used ghp_1234567890abcdefghijklmnop tonight.';
+    const given = { text, generatedBy: 'reporter-agent' as const, model: 'openai:y' };
+    expect((await renderer.renderAll(again.value, given)).ok).toBe(true);
+    const json = readFileSync(join(runDir, 'report.json'), 'utf8');
+    expect(json).toContain('openai:y');
+    expect(json).not.toContain('ghp_1234567890abcdefghijklmnop');
     expect(readFileSync(join(runDir, 'report.html'), 'utf8')).toContain('s::t');
     expect(compareReportWithRunDir(runDir).mismatches).toEqual([]);
   });

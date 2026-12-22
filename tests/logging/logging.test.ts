@@ -41,11 +41,15 @@ describe('F79-F82 — Logger, Redactor, EventLogSink, and validate-logs', () => 
     logger.child({ component: 'agent', agentId: 'planner', taskId: 't-1234567890abcdef' }).info('assigned', {
       event: 'task.assigned',
     });
+    // C1: the id of a discovery step is valid in a log record too
+    logger
+      .child({ component: 'agent', agentId: 'scout', taskId: 'dt-ng-20261222-013005-a1b2c3-001' })
+      .info('discovery started', { event: 'discovery.started' });
     await logger.flush();
 
     const validation = validateLogFile(logPath);
     expect(validation.valid).toBe(true);
-    expect(validation.totalLines).toBe(2);
+    expect(validation.totalLines).toBe(3);
   });
 
   it('F80 & F82: records agent lifecycle + recovery sequences and rotates night-shift.log', async () => {

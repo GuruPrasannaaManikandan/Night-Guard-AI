@@ -273,12 +273,13 @@ export class WorkspaceManager {
   }
 
   /**
-   * git does not delete Windows junctions, and npm and pnpm put them into node_modules: what git leaves of a
-   * worktree is deleted here. A link is removed, never followed.
+   * npm and pnpm put links into node_modules (junctions on Windows). `git worktree remove` of Git for Windows
+   * follows them and deletes what they point to, which may be outside the worktree (`npm link`, `file:../x`).
+   * So the directory is deleted here, where a link is removed and never followed, and git only forgets it.
    */
   private async drop(dir: string): Promise<void> {
-    await this.g(['worktree', 'remove', '--force', dir]);
     await this.erase(dir);
+    await this.g(['worktree', 'remove', '--force', dir]);
   }
   private erase(file: string): Promise<void> {
     return fs.rm(file, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

@@ -92,6 +92,35 @@ describe('F03 — RepositoryScanner', () => {
     expect(result.warnings).toHaveLength(0);
   });
 
+  it('detects pnpm build/test commands when pnpm-lock.yaml or packageManager=pnpm is present', async () => {
+    const root = createTempDir('ng-f03-pnpm-');
+    writeFileSync(
+      join(root, 'package.json'),
+      JSON.stringify({
+        name: 'pnpm-fixture',
+        packageManager: 'pnpm@10.34.10',
+        scripts: { build: 'tsc', test: 'vitest run' },
+      }),
+      'utf8',
+    );
+    writeFileSync(join(root, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n', 'utf8');
+
+    const ctx: RepositoryContext = {
+      repositoryId: '123456abcdef',
+      rootPath: root,
+      gitDir: join(root, '.git'),
+      remotes: [],
+      connectedAt: new Date().toISOString(),
+    };
+
+    const scanner = new DefaultRepositoryScanner();
+    const res = await scanner.scan(ctx, { exclude: [] });
+    expect(res.detectedCommands).toEqual({
+      build: 'pnpm run build',
+      test: 'pnpm test',
+    });
+  });
+
   it('truncates when maxFiles is exceeded', async () => {
     const root = createTempDir('ng-f03-trunc-');
     writeFileSync(join(root, 'a.ts'), '1', 'utf8');

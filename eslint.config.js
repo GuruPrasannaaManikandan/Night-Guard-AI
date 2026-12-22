@@ -14,6 +14,28 @@ export default tseslint.config(
     },
   },
   {
+    files: [
+      'src/cli/**/*.ts',
+      'src/cli.ts',
+      'src/config/**/*.ts',
+      'src/logging/**/*.ts',
+      'src/repository/**/*.ts',
+      'src/integrations/github/**/*.ts',
+      'src/pr-monitoring/**/*.ts',
+      'src/reporting/**/*.ts',
+      'scripts/**/*.ts',
+    ],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: 'CatchClause[body.body.length=0]',
+          message: 'Empty catch blocks are forbidden. Call reportError(err) or rethrow.',
+        },
+      ],
+    },
+  },
+  {
     files: ['tests/**/*.ts', 'spikes/**/*.ts', 'scripts/**/*.ts'],
     rules: { 'no-console': 'off' },
   },

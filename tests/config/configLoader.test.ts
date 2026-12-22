@@ -120,6 +120,14 @@ describe('F06 & F89 — ConfigLoader', () => {
       expect(shellMeta.error.code).toBe('CONFIG_INVALID');
       expect(shellMeta.error.message).toContain('verification.buildCommand');
     }
+
+    writeFileSync(join(dir, 'nightguard.config.json'), JSON.stringify({ flaky: { maxReruns: 21 } }), 'utf8');
+    const flakyCap = loader.load({ cwd: dir, env: {}, loadDotEnv: false });
+    expect(flakyCap.ok).toBe(false);
+    if (!flakyCap.ok) {
+      expect(flakyCap.error.code).toBe('CONFIG_INVALID');
+      expect(flakyCap.error.message).toContain('flaky.maxReruns');
+    }
   });
 
   it('rejects secret values inside config file with CONFIG_SECRET_IN_FILE', () => {

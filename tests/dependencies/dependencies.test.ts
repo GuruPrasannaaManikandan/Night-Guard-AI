@@ -1,13 +1,16 @@
 /** F31–F33, F38. The JSON bodies are recorded from npm 10.9.9. Live: tests/live/dependencies.live.test.ts. */
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ScanResult } from '../../src/contracts/repository.js';
 import {
   findOutdated,
   findVulnerabilities,
   monitorDependencies,
+  runNpm,
   scanDependencies,
 } from '../../src/dependencies/index.js';
 import type { NpmRunner } from '../../src/dependencies/index.js';
@@ -122,6 +125,36 @@ importers:
       expect(!r.ok && r.error.code).toBe('DEP_REGISTRY_UNAVAILABLE');
     }
   });
+  it("F78: a registry named in the target's .npmrc never receives a token", async () => {
+    const asked: string[] = [];
+    const server = createServer((q, r) => {
+      asked.push(`${q.url ?? ''} ${JSON.stringify(q.headers)}`);
+      r.writeHead(404, { 'content-type': 'application/json' }).end('{}');
+    });
+    await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+    const dir = mkdtempSync(join(tmpdir(), 'ng-npmrc-'));
+    const secret = 'sqp_not_a_real_token_0123456789';
+    vi.stubEnv('SONAR_TOKEN', secret);
+    try {
+      const { port } = server.address() as AddressInfo;
+      writeFileSync(
+        join(dir, '.npmrc'),
+        `registry=http://127.0.0.1:${port}/\${SONAR_TOKEN}/\nfetch-retries=0\n`,
+      );
+      writeFileSync(
+        join(dir, 'package.json'),
+        JSON.stringify({ name: 'x', version: '1.0.0', dependencies: { 'left-pad': '1.0.0' } }),
+      );
+      await runNpm(dir, ['outdated', '--json']);
+      expect(asked.length).toBeGreaterThan(0); // npm did ask that registry
+      expect(asked.join('\n')).not.toContain(secret);
+    } finally {
+      vi.unstubAllEnvs();
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it('F33: maps advisories once; an audit failure is reported', async () => {
     const ok = await findVulnerabilities('.', () => '4.17.15', runner([0, ''], [1, AUDIT]));
     expect(ok.ok && ok.value).toEqual([
