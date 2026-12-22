@@ -204,4 +204,32 @@ describe('F02 & F16-F18 — GitHubAdapter', () => {
       expect(logRes.value).not.toContain('ghp_');
     }
   });
+
+  it("returns a found pull request with its body, and GitHub's times in the contract's format", async () => {
+    const octokit = createFakeOctokit();
+    vi.mocked(octokit.rest.pulls.list).mockResolvedValue({
+      data: [
+        {
+          number: 7,
+          title: 'NightGuard: fix',
+          body: '<!-- nightguard:task=t-1 -->',
+          html_url: 'https://github.com/acme/demo/pull/7',
+          state: 'open',
+          draft: true,
+          user: { login: 'bot' },
+          head: { ref: 'nightguard/ng-1/sonar-abc', sha: 'f'.repeat(40) },
+          base: { ref: 'main' },
+          created_at: '2026-12-22T01:00:00Z', // GitHub sends no milliseconds
+          updated_at: '2026-12-22T01:00:00Z',
+        },
+      ],
+    });
+    const adapter = new OctokitGitHubAdapter({ owner: 'acme', repo: 'demo', octokit });
+    const found = await adapter.findPullRequestByHead('nightguard/ng-1/sonar-abc');
+    expect(found.ok && found.value).toMatchObject({
+      number: 7,
+      body: '<!-- nightguard:task=t-1 -->',
+      updatedAt: '2026-12-22T01:00:00.000Z',
+    });
+  });
 });

@@ -98,4 +98,35 @@ describe('F74 Background Processing', () => {
     );
     expect(!r.ok && r.error.code).toBe('OMEGA_INIT_FAILED');
   }, 20_000);
+
+  it("a resumed child that fails is not taken for working because of the earlier process's events", async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ng-detach-'));
+    const events = join(dir, 'events.jsonl');
+    appendFileSync(
+      events,
+      JSON.stringify({ type: 'session.started', seq: 1, runId: RUN_ID, data: {} }) + '\n',
+    );
+    const all = fileStore(events);
+    const store = {
+      async *readEvents(_: string, f: { afterSeq?: number } = {}): AsyncIterable<ExecutionEvent> {
+        for await (const e of all.readEvents()) if (e.seq > (f.afterSeq ?? 0)) yield e;
+      },
+    };
+    const entry = childScript(dir, `process.exit(6);`);
+    const logPath = join(dir, 'l.log');
+    const r = await spawnDetached(
+      {
+        runId: RUN_ID,
+        entry,
+        args: ['resume'],
+        logPath,
+        cwd: dir,
+        waitMs: 10_000,
+        afterSeq: 1,
+        startedBy: ['recovery.completed'],
+      },
+      store,
+    );
+    expect(!r.ok && r.error).toMatchObject({ code: 'COMMAND_FAILED', details: { exitCode: 6 } });
+  }, 20_000);
 });

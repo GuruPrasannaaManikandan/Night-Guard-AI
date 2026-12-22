@@ -63,6 +63,11 @@ The handle differs from doc 01 §4.1 on purpose. `OmegaRuntimeHandle` exposes `r
 | I28 | The verifier tool passes the pipeline the verification's own execution id (`…-verify`), and `VerifyStage` rejects a result with another id. | Proposal C21. |
 | I29 | An accepted task without a pull request makes the exit code 1 and is listed as `unpublished`; the session state stays `completed`. | Proposal C23. |
 | I30 | The worktree is reset before every Tirion start, also right after `create`, which returns the existing worktree of a repair whose process was killed. | Tirion is not idempotent (doc 03 §5). |
+| I31 | The engine's abort signal reaches the verification, which kills its processes; one verification has a time limit of its own. A Tirion or verification process that may still run keeps its worktree from being reused. | Proposal C25; shutdown and F78. |
+| I32 | What is published is the revision that was verified: `commit` refuses a worktree that changed after acceptance. The worktree is removed once the pull request exists. | Closes the open point of the earlier §8. |
+| I33 | `runSession` also runs the workflows that need no agent (`sideWorkflows`). A run without `tech_debt` starts neither Omega nor Tirion. | Proposal C28. |
+| I34 | The final report is written after the session has ended, so it shows the final state; the reporter agent's paragraph is kept in `narrative.json`. A report that cannot be written is `reportError`. | F83–F87: the report must agree with the run's files. |
+| I35 | `--dry-run` plans with the real services and ends each task `skipped` (`dry_run`); Tirion does not start. `github.createPullRequests: false` commits locally and publishes nothing. | Doc 04 §4.2, §11.1. |
 
 ## 4. Interfaces that affect other developers (please confirm)
 
@@ -128,22 +133,14 @@ NG_IT_OMEGA=1 OMEGA_MODEL=<vendor:model> <PROVIDER_KEY>=… pnpm test:live
 - Multi-process tests start real Node processes with `--experimental-transform-types` and
   `tests/fixtures/register-ts.mjs`, which resolves `./x.js` to `./x.ts` before the build.
 
-## 8. Not done yet
+## 8. All modules together (PR #4)
 
-- Live runs: they need a model key, Node ≥ 22.18, and teammates' real modules (IC-2).
-- `docs/evidence/omega-trace/<runId>/events.jsonl` (deliverable 7) comes from the first live slice.
-- The CLI wiring (`nightguard run/status/stop/doctor`) is Agneay's. `nightguard run` calls `runSession`; `resume` calls `resumeSession`; `status` uses `StatusProvider`; `stop` uses `writeStopFile`; `doctor` uses `OmegaRuntimeFactory.probe`.
-- Real modules, 2026-12-22, local merge of this branch with `feat/deeraj-on-orchestration` (`561f244`) and
-  `feat/chetan-tirion-sonarqube` (`6fd3212`): two issues are repaired, verified and published, one PR each, with
-  the real engine, store, recovery, worktrees, verification pipeline, `PrService`, SonarQube client (over HTTP) and
-  `RepairService`. Killing the process at five points and resuming gives one PR per task. Stand-ins: the SonarQube
-  server, the scanner and Tirion programs, the GitHub API, the repository scanner and the model. CI uses fakes for
-  the other modules, so it cannot show this. An earlier version of this section reported publishing on resume from a
-  probe that wrote the result under the id the engine expected; that hid the C21 mismatch, fixed since (I28).
-- That result needs a build and test command that is not `npm`/`npx`/`pnpm` on Windows, and `.scannerwork` in the
-  target's `.gitignore`. Without either, the verification module at `561f244` rejects every repair (Deeraj, PR #3).
-- A worktree edited after acceptance is still committed: nothing compares it with the verified revision before
-  the PR is created. The check needs `WorkspaceManager.worktreeRevision` in the port (Deeraj).
-- `resume` in detached mode: `spawnDetached` treats an earlier `session.started` event as a successful start, so
-  the CLI must run `resume` in the foreground until C24 is decided. Which component emits `pr.failed` is
-  also open (C23).
+The rows above marked "blocked" by a teammate's module describe PR #2 alone. Since then PR #7 (Chetan), PR #3
+(Deeraj) and PR #4 (Agneay) are joined, and `src/cli/compose.ts` builds the engine with the real modules. How this
+was tested, with which stand-ins, and what no test has shown yet: [04-cli-integration.md](../evidence/04-cli-integration.md).
+
+Still open:
+
+- Live runs with a model provider, SonarQube Cloud, Tirion's own model and GitHub. No credentials were available.
+- `docs/evidence/omega-trace/<runId>/events.jsonl` (deliverable 7) comes from the first live run.
+- Which component emits `pr.failed` (C23).

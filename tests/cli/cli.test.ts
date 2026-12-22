@@ -2,10 +2,10 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execa } from 'execa';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { STATE_SCHEMA_VERSION, type RunState } from '../../src/contracts/index.js';
 import { ExecaGit } from '../../src/repository/git.js';
-import { computeRepositoryId } from '../../src/repository/RepositoryAdapter.js';
+import build, { nodeArgs } from '../helpers/build.js';
 
 const CLI_BIN = resolve(process.cwd(), 'dist', 'cli.js');
 const tempDirs: string[] = [];
@@ -17,7 +17,7 @@ function createTempDir(prefix: string): string {
 }
 
 async function runCli(args: string[], opts: { cwd: string; env?: Record<string, string | undefined> }) {
-  return execa(process.execPath, [CLI_BIN, ...args], {
+  return execa(process.execPath, [...nodeArgs(), CLI_BIN, ...args], {
     cwd: opts.cwd,
     env: {
       ...process.env,
@@ -154,6 +154,7 @@ function writeSampleRun(
   return runDir;
 }
 
+beforeAll(build, 120_000);
 afterEach(() => {
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -215,7 +216,7 @@ describe('F88-F95 — CLI end-to-end tests via node dist/cli.js', () => {
     expect(failReport.checks[0].status).toBe('fail');
   });
 
-  it('F90: run supports --dry-run (exit 0), --cron P2 (exit 2), failed prereqs (exit 3), and active lock (exit 6)', async () => {
+  it('F90: run rejects --cron (P2, exit 2) and failed prerequisites (exit 3); the rest is in tests/e2e', async () => {
     const dir = createTempDir('ng-cli-run-');
     await initTempGitRepo(dir);
     await runCli(['init', '--repo', '.'], { cwd: dir });
@@ -233,31 +234,20 @@ describe('F88-F95 — CLI end-to-end tests via node dist/cli.js', () => {
     const failPrereq = await runCli(['run'], { cwd: dir });
     expect(failPrereq.exitCode).toBe(3);
     expect(existsSync(join(dir, 'runs'))).toBe(false);
-
-    // Valid --dry-run starts run, writes state + logs, exits 0
-    const dryRes = await runCli(['run', '--dry-run', '--json'], { cwd: dir });
-    expect(dryRes.exitCode).toBe(0);
-    const out = JSON.parse(dryRes.stdout);
-    expect(out.runId).toMatch(/^ng-\d{8}-\d{6}-[a-f0-9]{6}$/);
-    expect(existsSync(join(dir, 'runs', out.runId, 'state.json'))).toBe(true);
-
-    // Lock held by live process (current PID) exits 6
-    const repoId = computeRepositoryId([], dir);
-    mkdirSync(join(dir, '.nightguard', 'locks'), { recursive: true });
-    writeFileSync(
-      join(dir, '.nightguard', 'locks', `${repoId}.lock`),
-      JSON.stringify({ runId: 'ng-active', pid: process.pid }),
-      'utf8',
-    );
-    const lockedRes = await runCli(['run', '--dry-run'], { cwd: dir });
-    expect(lockedRes.exitCode).toBe(6);
   });
 
   it('F91, F92, F93, F94 & stop: status, logs, resume, report, stop cover exit codes 0, 1, 2, 4, 5', async () => {
     const dir = createTempDir('ng-cli-ops-');
     const runsDir = join(dir, 'runs');
     const runId = 'ng-20261222-013005-a1b2c3';
-    const runDir = writeSampleRun(runsDir, runId, { state: 'interrupted', endedAt: undefined });
+    const baseSha = await initTempGitRepo(dir);
+    await runCli(['init', '--repo', '.'], { cwd: dir });
+    const cfgPath = join(dir, 'nightguard.config.json');
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    cfg.repository.defaultBranchOverride = 'main';
+    cfg.github = { createPullRequests: false }; // else the plan asks GitHub for existing pull requests
+    writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
+    const runDir = writeSampleRun(runsDir, runId, { state: 'interrupted', endedAt: undefined, baseSha });
 
     // Status valid (exit 0)
     const statusOk = await runCli(['status', '--run-id', runId, '--json'], { cwd: dir });
@@ -306,12 +296,12 @@ describe('F88-F95 — CLI end-to-end tests via node dist/cli.js', () => {
     const repWriteFail = await runCli(['report', '--run-id', runId, '--out', blockerFile], { cwd: dir });
     expect(repWriteFail.exitCode).toBe(1);
 
-    // Stop on a completed run writes STOP file and exits 0
+    // Stop on a completed run has nothing to do: exit 0, and no STOP file that a later resume would obey
     const completedRunId = 'ng-20261222-020000-ffffff';
     const completedDir = writeSampleRun(runsDir, completedRunId, { state: 'completed' });
     const stopOk = await runCli(['stop', '--run-id', completedRunId], { cwd: dir });
     expect(stopOk.exitCode).toBe(0);
-    expect(existsSync(join(completedDir, 'STOP'))).toBe(true);
+    expect(existsSync(join(completedDir, 'STOP'))).toBe(false);
 
     // Corrupt state.json -> exit 5 on status, resume, and report
     const corruptId = 'ng-20261222-030000-badbad';
@@ -322,5 +312,26 @@ describe('F88-F95 — CLI end-to-end tests via node dist/cli.js', () => {
     expect((await runCli(['status', '--run-id', corruptId], { cwd: dir })).exitCode).toBe(5);
     expect((await runCli(['resume', '--run-id', corruptId, '--dry-run'], { cwd: dir })).exitCode).toBe(5);
     expect((await runCli(['report', '--run-id', corruptId], { cwd: dir })).exitCode).toBe(5);
+  });
+
+  it('finds the runs when the configuration is missing and NIGHTGUARD_RUNS_DIR is set but empty', async () => {
+    const dir = createTempDir('ng-cli-env-');
+    writeFileSync(join(dir, '.env'), 'NIGHTGUARD_RUNS_DIR=\n', 'utf8'); // as copied from .env.example
+    const runId = 'ng-20261222-013005-a1b2c3';
+    writeSampleRun(join(dir, 'runs'), runId);
+    expect((await runCli(['status', '--run-id', runId], { cwd: dir })).exitCode).toBe(0);
+    // resume needs the configuration: that is what is missing, not the run
+    const resume = await runCli(['resume', '--run-id', runId], { cwd: dir });
+    expect(resume.exitCode, resume.stderr).toBe(3);
+    expect(resume.stderr).toContain('CONFIG_MISSING');
+  });
+
+  it('stop does not claim success for a run whose process is gone', async () => {
+    const dir = createTempDir('ng-cli-gone-');
+    const runId = 'ng-20261222-013005-a1b2c3';
+    writeSampleRun(join(dir, 'runs'), runId, { state: 'running', endedAt: undefined });
+    const r = await runCli(['stop', '--run-id', runId], { cwd: dir });
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toContain(`nightguard resume --run-id ${runId}`);
   });
 });

@@ -50,7 +50,7 @@ export function loadConfig(
 /** --runs-dir, NIGHTGUARD_RUNS_DIR, `logging.runsDir`, `runs`. Works without a (valid) configuration file. */
 export function runsDirOf(c: CommandEnv, o: GlobalOptions): string {
   const config = loadConfig(c, o);
-  const fallback = o.runsDir ?? c.env.NIGHTGUARD_RUNS_DIR ?? 'runs';
+  const fallback = o.runsDir || c.env.NIGHTGUARD_RUNS_DIR || 'runs'; // an empty variable counts as unset
   return resolve(c.cwd, config.ok ? config.value.logging.runsDir : fallback);
 }
 

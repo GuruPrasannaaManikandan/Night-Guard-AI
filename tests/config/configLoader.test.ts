@@ -2,8 +2,14 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ConfigLoader, maskSecretValue } from '../../src/config/ConfigLoader.js';
+import {
+  ConfigLoader,
+  computeConfigHash,
+  loadDotEnv,
+  maskSecretValue,
+} from '../../src/config/ConfigLoader.js';
 import { DEFAULT_CONFIG } from '../../src/config/defaults.js';
+import type { NightGuardConfig } from '../../src/contracts/config.js';
 
 const tempDirs: string[] = [];
 
@@ -171,5 +177,26 @@ describe('F06 & F89 — ConfigLoader', () => {
     expect(maskSecretValue('sk-abcdefghijklmnopqrstuvwxyz')).toBe('sk-****wxyz');
     expect(maskSecretValue('short')).toBe('****');
     expect(maskSecretValue(undefined)).toBeNull();
+  });
+
+  it('the configuration hash covers nested values and not the order of the keys', () => {
+    const base = structuredClone(DEFAULT_CONFIG) as NightGuardConfig;
+    const changed = { ...base, limits: { ...base.limits, maxAttempts: base.limits.maxAttempts + 1 } };
+    const reordered = Object.fromEntries(Object.entries(base).reverse()) as unknown as NightGuardConfig;
+    expect(computeConfigHash(changed)).not.toBe(computeConfigHash(base));
+    expect(computeConfigHash(reordered)).toBe(computeConfigHash(base));
+  });
+
+  it('.env fills in what the environment lacks and overrides nothing', () => {
+    const dir = createTempDir('ng-cfg-env-');
+    writeFileSync(join(dir, '.env'), 'NG_TEST_A=file\nNG_TEST_B=file\n', 'utf8');
+    process.env.NG_TEST_A = 'shell';
+    try {
+      loadDotEnv(dir);
+      expect([process.env.NG_TEST_A, process.env.NG_TEST_B]).toEqual(['shell', 'file']);
+    } finally {
+      delete process.env.NG_TEST_A;
+      delete process.env.NG_TEST_B;
+    }
   });
 });

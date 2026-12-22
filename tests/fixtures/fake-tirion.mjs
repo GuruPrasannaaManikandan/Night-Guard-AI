@@ -23,8 +23,9 @@ const cwd = opt('--cd');
 for (const [f, text] of Object.entries(s.write ?? {})) writeFileSync(join(cwd, f), text);
 for (const g of s.git ?? []) execFileSync('git', g, { cwd, stdio: 'ignore' });
 if (s.stderr) process.stderr.write(s.stderr);
-// a hanging Tirion does not outlive the engine that was killed (on Linux it is then adopted by pid 1)
-if (s.hang) setInterval(() => process.platform !== 'win32' && process.ppid === 1 && process.exit(), 500);
+// a hanging Tirion does not outlive the engine that was killed (on Linux it then gets another parent)
+const parent = process.ppid;
+if (s.hang) setInterval(() => process.platform !== 'win32' && process.ppid !== parent && process.exit(), 500);
 else {
   const exit = s.exit ?? 0;
   if (s.raw !== undefined) writeFileSync(opt('--result-file'), s.raw);

@@ -130,4 +130,13 @@ describe('F04 — BranchDetector', () => {
     expect(res.value.defaultBranch).toBe('develop');
     expect(res.value.source).toBe('github');
   });
+
+  it('returns BRANCH_UNKNOWN when the default branch has no known commit; HEAD is no substitute', async () => {
+    const repoDir = createTempDir('ng-f04-nosha-');
+    await initRepoWithCommit(git, repoDir, 'feature');
+    const ctx = await new LocalRepositoryAdapter(git).connect(repoDir);
+    if (!ctx.ok) throw new Error(ctx.error.message);
+    const res = await new DefaultBranchDetector(git).detect(ctx.value, { defaultBranchOverride: 'main' });
+    expect(!res.ok && res.error.code).toBe('BRANCH_UNKNOWN');
+  });
 });

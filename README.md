@@ -32,19 +32,36 @@ NightGuard AI is structured as a strict TypeScript/Node.js (ESM) modular monolit
 
 ## Installation & Setup
 
-```bash
-npm install
-npm run schemas:generate
-npm run build
+```powershell
+corepack enable          # provides the pnpm version named in package.json
+pnpm install
+pnpm build
 ```
 
-Initialize configuration in your working directory:
+NightGuard works from a directory of its own, next to the repository it maintains. Create the configuration there:
 
-```bash
+```powershell
 node dist/cli.js init --repo ../target-repo
 ```
 
+The commands below are written as `nightguard …`; without a global link that is `node <path>/dist/cli.js …`.
+
 Copy `.env.example` to `.env` and populate your secrets (never commit `.env` or put secrets in `nightguard.config.json`).
+
+Then fill in `nightguard.config.json`:
+
+| Key | Meaning |
+|---|---|
+| `repository.path` | the local clone to maintain; its `origin` must be the GitHub repository |
+| `sonar.organization`, `sonar.projectKey` | the SonarQube Cloud project |
+| `omega.model` | `vendor:model`, or set `OMEGA_MODEL` |
+| `verification.buildCommand`, `testCommand` | default: found in the target's `package.json`; a repair is never accepted without them |
+| `verification.installCommand` | default: found from the lock file (`npm ci`, `pnpm install --frozen-lockfile`, …). It runs in every fresh worktree |
+| `github.createPullRequests` | `false` keeps accepted repairs on local branches; `GITHUB_TOKEN` is then not needed |
+| `limits.*` | tasks per run, attempts, duration, timeouts |
+
+Check everything with `nightguard doctor` before the first night. `run` makes the same checks and starts nothing
+when one fails (exit 3).
 
 ---
 
@@ -85,15 +102,33 @@ Global options available on all commands:
 
 ---
 
-## Verification & Utility Scripts
+## What a night does
 
-```bash
-npm run typecheck         # TypeScript strict type checking
-npm run lint              # ESLint (forbids empty catch blocks)
-npm run check:circular    # Madge circular dependency check (must be 0)
-npm test                  # Run full Vitest suite
-npm run validate-logs -- runs/<runId>/nightguard.jsonl
-npm run compare-report -- runs/<runId>
+1. **Scout and planner** read the open SonarQube issues and plan a repair for each safe one.
+2. **Repair**: Tirion edits one worktree per task, on a branch `nightguard/<runId>/…`. Your checkout is not touched.
+3. **Verifier**: diff scope, install, build, tests, SonarQube analysis of the branch, quality gate. Code decides, not the model.
+4. Accepted repairs become **draft** pull requests. NightGuard never merges and never pushes to the default branch.
+5. **Reporter** writes `report.md`, `report.json` and `report.html` in `runs/<runId>/`.
+
+A run that was killed continues with `nightguard resume --run-id <id>`. A run whose accepted repairs could not all be
+published ends with exit code 1 and can be resumed as well.
+
+### Known limits
+
+- `sonar.analysisMode: "pull_request"` is not implemented; the SonarQube plan must support branch analysis.
+- `--cron`, automated PR repair (F20–F22) and dependency updates (F34–F37) are deferred (P2).
+- What was tested with real services and what with stand-ins: [docs/evidence/04-cli-integration.md](docs/evidence/04-cli-integration.md).
+
+---
+
+## Development
+
+```powershell
+pnpm validate            # typecheck, lint, format, import cycles, tests, build
+pnpm test:e2e            # the built CLI against stand-in services, about 5 minutes
+pnpm schemas:generate    # after a change of the configuration or report schema
+pnpm validate-logs runs/<runId>/nightguard.jsonl
+pnpm compare-report runs/<runId>
 ```
 
 ---

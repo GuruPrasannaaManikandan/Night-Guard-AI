@@ -13,6 +13,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
@@ -20,12 +21,13 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import type { ExecutionEvent } from '../../src/contracts/events.js';
 import type { RunState } from '../../src/contracts/persistence.js';
 import type { MorningReport } from '../../src/contracts/report.js';
 import type { Task } from '../../src/contracts/tasks.js';
 import { TOOL_NAMES } from '../../src/agents/definitions.js';
+import { nodeArgs } from '../helpers/build.js';
 
 const here = (f: string): string => fileURLToPath(new URL(f, import.meta.url));
 const ROOT = here('../..');
@@ -35,12 +37,6 @@ export const SECRETS = {
   SONAR_TOKEN: `sqp_${'c3D4'.repeat(10)}`,
   OPENAI_API_KEY: `sk-${'e5F6'.repeat(10)}`,
 };
-
-/** `pnpm build`, so that the tests never run an old build. */
-export function build(): void {
-  const tsc = join(ROOT, 'node_modules/typescript/bin/tsc');
-  execFileSync(process.execPath, [tsc, '-p', 'tsconfig.build.json'], { cwd: ROOT, stdio: 'inherit' });
-}
 
 /** Programs in one directory: `npx` for PATH and the `tirion` executable. */
 function programs(dir: string): { path: string; tirion: string } {
@@ -92,6 +88,12 @@ export interface Pull {
 /** What Tirion does for the issue of one file; the format of tests/fixtures/fake-tirion.mjs. */
 export type Repair = Record<string, unknown>;
 
+export const fix = (f: string): Repair => ({ write: { [`src/${f}.ts`]: `export const ${f} = 1;\n` } });
+/** Edits the file but leaves the issue in place. */
+export const useless = (f: string): Repair => ({
+  write: { [`src/${f}.ts`]: `import x from "x";\n// tried\nexport const ${f} = 1;\n` },
+});
+
 export class World {
   readonly root = realpathSync.native(mkdtempSync(join(tmpdir(), 'ng e2e '))); // with a space, on purpose
   readonly target = join(this.root, 'target');
@@ -123,6 +125,11 @@ export class World {
   close(): void {
     this.server.closeAllConnections();
     this.server.close();
+    try {
+      rmSync(this.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      // Windows may still hold a file of a killed process; the directory is in the temporary folder
+    }
   }
 
   // ------------------------------------------------------------------ target repository
@@ -160,6 +167,7 @@ export class World {
     this.git('remote', 'add', 'origin', 'https://github.com/acme/target.git');
     this.git('remote', 'set-url', '--push', 'origin', join(this.root, 'origin.git'));
     this.git('update-ref', 'refs/remotes/origin/main', 'main');
+    this.git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main'); // as `git clone` does
   }
 
   /** NightGuard runs in a directory of its own next to the target, as documented (matrix §6.2). */
@@ -181,10 +189,7 @@ export class World {
     args: string[],
     env: Record<string, string | undefined> = {},
   ): ChildProcess & { output: () => string } {
-    const [major, minor] = process.versions.node.split('.').map(Number) as [number, number];
-    const old = major === 22 && minor < 18;
-    const node = old ? ['--import', pathToFileURL(here('./oldNode.mjs')).href] : [];
-    const child = spawn(process.execPath, [...node, join(ROOT, 'dist/cli.js'), ...args], {
+    const child = spawn(process.execPath, [...nodeArgs(), join(ROOT, 'dist/cli.js'), ...args], {
       cwd: this.home,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: {

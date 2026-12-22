@@ -68,3 +68,28 @@ jobs:
       - run: pnpm exec vitest run tests/crash/engine.crash.test.ts
         env:
           NG_CRASH_ENGINE: '1'
+
+  # The built CLI against stand-in services: run, detach, stop, kill, resume, report.
+  e2e:
+    name: end to end (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm test:e2e

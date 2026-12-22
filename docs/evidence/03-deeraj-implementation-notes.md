@@ -116,6 +116,15 @@ Bugs this found, now fixed:
 4. A crash that lost only a log line's newline corrupted the log on the next append, and `history.jsonl` had no
    tail repair. Reading a log no longer modifies it, so a second process cannot damage a live run.
 
+## 2026-12-22: joined with the CLI (PR #4)
+
+- **A verification needs dependencies.** A new worktree has none, so every npm project was rejected at the build.
+  `BuildVerifier.install` runs `verification.installCommand`, or the command that fits the lock file, first.
+- **Links in `node_modules`.** On Windows git does not delete junctions, which npm and pnpm create. Worktrees stayed on
+  disk and blocked the same task in the next run. `WorkspaceManager` deletes what git leaves and follows no link.
+- **File modes** are not part of the verified revision: npm makes local `bin` files executable on Linux.
+- Open item 1 above is unchanged: recovery restarts the stage. Open items 4 and 5 are solved.
+
 ## Evidence per function
 
 Logs: `docs/evidence/F63/crash-50-iterations.log`, `docs/evidence/F67/engine-crash.log` (all five kill points) and

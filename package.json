@@ -33,6 +33,7 @@
     "format:check": "prettier --check .",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "test:live": "vitest run tests/live",
     "schemas:generate": "tsx scripts/generate-schemas.ts",
     "validate-logs": "tsx scripts/validate-logs.ts",
