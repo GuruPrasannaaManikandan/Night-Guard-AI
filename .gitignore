@@ -1,0 +1,23 @@
+# dependencies and build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# secrets — never commit; .env.example holds the empty template
+.env
+.env.*
+!.env.example
+
+# NightGuard working data (Omega stores, worktrees, locks)
+.nightguard/
+
+# run output; evidence runs are committed selectively and unedited after a run
+runs/*
+!runs/.gitkeep
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,50 @@
+{
+  "name": "nightguard-ai",
+  "version": "0.1.0",
+  "description": "NightGuard AI — Autonomous Overnight Software Maintenance Platform. Your repository sleeps. NightGuard works.",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "packageManager": "pnpm@10.34.10",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:live": "vitest run tests/live",
+    "deps:circular": "madge --circular --extensions ts --ts-config tsconfig.json src",
+    "validate": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm deps:circular && pnpm test && pnpm build"
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "1.9.0",
+    "ulid": "3.0.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "22.20.8",
+    "eslint": "10.17.0",
+    "madge": "8.0.0",
+    "prettier": "3.10.3",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.76.0",
+    "vitest": "5.1.2"
+  }
+}
