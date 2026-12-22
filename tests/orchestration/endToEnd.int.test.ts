@@ -7,6 +7,10 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { executionIdOf } from '../../src/contracts/ids.js';
+import type { Task } from '../../src/contracts/tasks.js';
+import type { VerificationResult } from '../../src/contracts/verification.js';
+import { makeError } from '../../src/core/errors.js';
 import { prepareRun } from '../../src/orchestration/composition.js';
 import { resolveLimits } from '../../src/runtime/limits.js';
 import { RUN_ID, harness, session } from '../fakes/fixtures.js';
@@ -16,9 +20,11 @@ import type { FakeOptions } from '../fakes/services.js';
 
 async function slice(
   o: FakeOptions & { tirionTimeoutSec?: number; tirionGraceMs?: number; maxAttempts?: number } = {},
+  adjust: (services: ReturnType<typeof fakeServices>) => void = () => undefined,
 ) {
   const h = await harness();
   const services = fakeServices(h.store, { issues: [issue('A')], ...o });
+  adjust(services);
   const limits = {
     ...resolveLimits({
       limits: {
@@ -95,6 +101,46 @@ describe('end-to-end slice on real Omega', () => {
         'reporter:running',
       ]),
     );
+    await r.runtime.dispose();
+  });
+
+  it('the verification result is stored under the id the task keeps, so it can be published (C21)', async () => {
+    // Deeraj's rule on both sides (VerificationPipeline.verify, PrService guard): the pipeline stores the
+    // result under the execution id it is given; PrService looks it up by task.lastExecutionId.
+    const stored = new Map<string, VerificationResult>();
+    const r = await slice({}, (s) => {
+      const verify = s.verification.verify.bind(s.verification);
+      s.verification.verify = async (execution, plan, ws) => {
+        const result = await verify(execution, plan, ws);
+        stored.set(execution.executionId, result);
+        return result;
+      };
+      const create = s.prs.createForAcceptedTask.bind(s.prs);
+      s.prs.createForAcceptedTask = async (task, result) =>
+        stored.get(task.lastExecutionId ?? '')?.decision === 'accepted'
+          ? create(task, result)
+          : { ok: false, error: makeError('ILLEGAL_STATE', 'no persisted accepted result', 't', 'pr') };
+    });
+    await r.engine.start(session());
+    const t = Object.values(r.store.states.get(RUN_ID)?.tasks ?? {})[0] as Task;
+    expect([...stored.keys()]).toEqual([executionIdOf(t.taskId, 1, 'verify')]);
+    expect(t.lastExecutionId).toBe(executionIdOf(t.taskId, 1, 'verify'));
+    expect(t.pullRequest?.number).toBe(7);
+    await r.runtime.dispose();
+  });
+
+  it('a verification result for another execution is not accepted', async () => {
+    const r = await slice({ maxAttempts: 1 }, (s) => {
+      const verify = s.verification.verify.bind(s.verification);
+      s.verification.verify = async (e, plan, ws) => ({
+        ...(await verify(e, plan, ws)),
+        executionId: 'x-other',
+      });
+    });
+    await r.engine.start(session());
+    const t = Object.values(r.store.states.get(RUN_ID)?.tasks ?? {})[0];
+    expect(t?.state).toBe('failed');
+    expect(r.services.calls.some((c) => c.startsWith('pr:'))).toBe(false);
     await r.runtime.dispose();
   });
 

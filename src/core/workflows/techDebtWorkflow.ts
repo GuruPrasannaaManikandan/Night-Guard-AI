@@ -325,6 +325,18 @@ export class VerifyStage implements StageExecutor<VerifyInputs, VerificationResu
           }),
         );
       }
+      if (result.executionId !== ctx.executionId) {
+        // Accepting it would leave the task pointing at a result nobody can find: no PR, no error until then.
+        return fail(
+          makeError(
+            'AGENT_RUN_FAILED',
+            `verification result is for execution ${result.executionId}, expected ${ctx.executionId}`,
+            C,
+            'verify',
+            { runId: ctx.runId, taskId: result.taskId },
+          ),
+        );
+      }
       return ok(result);
     } catch (err) {
       return fail(toNightGuardError(err, 'AGENT_RUN_FAILED', C, 'verify', { runId: ctx.runId }));
