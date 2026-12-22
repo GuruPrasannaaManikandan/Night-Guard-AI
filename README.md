@@ -60,6 +60,11 @@ Then fill in `nightguard.config.json`:
 | `github.createPullRequests` | `false` keeps accepted repairs on local branches; `GITHUB_TOKEN` is then not needed |
 | `limits.*` | tasks per run, attempts, duration, timeouts |
 
+**One setting in SonarQube Cloud is required.** Set the project's long-lived branches pattern to
+`(branch|release)-.*|nightguard-full/.*` before the first run. NightGuard scans every repair a second time under
+`nightguard-full/…`, because only a long-lived branch lists all issues. Without the pattern no repair is accepted
+(`issue_resolution_inconclusive`), see [sonar-branches.md](docs/evidence/spikes/sonar-branches.md).
+
 Check everything with `nightguard doctor` before the first night. `run` makes the same checks and starts nothing
 when one fails (exit 3).
 

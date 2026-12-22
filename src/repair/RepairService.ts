@@ -181,6 +181,7 @@ export class TirionRepairService implements RepairService {
     plan: RepairPlan,
     ws: Workspace,
     analysis: AnalysisResult,
+    signal?: AbortSignal,
   ): Promise<IssueResolutionCheck> {
     const say = (resolved: IssueResolutionCheck['resolved'], evidence: string): IssueResolutionCheck => ({
       issueId: plan.issueId,
@@ -195,7 +196,7 @@ export class TirionRepairService implements RepairService {
     const component = (target?.raw as Partial<SonarIssue> | undefined)?.component;
     if (!target?.rule || !component) return say('inconclusive', 'the original issue is not stored');
 
-    const listed = await this.branchWithAllIssues(ws, analysis);
+    const listed = await this.branchWithAllIssues(ws, analysis, signal);
     if (!listed.ok) return say('inconclusive', listed.why);
     const where = { branch: listed.branch };
     const r = await this.d.sonar.searchIssues({
@@ -220,6 +221,7 @@ export class TirionRepairService implements RepairService {
   private async branchWithAllIssues(
     ws: Workspace,
     analysis: AnalysisResult,
+    signal?: AbortSignal,
   ): Promise<{ ok: true; branch: string } | { ok: false; why: string }> {
     const branch = analysis.branch ?? ws.branch;
     if (!analysis.pullRequest) {
@@ -231,7 +233,7 @@ export class TirionRepairService implements RepairService {
       return { ok: false, why: `SonarQube lists only new issues for ${branch}, and no full scan is set up` };
     }
     const name = fullScanBranch(branch);
-    const full = await this.d.fullScan(ws, name, analysis.revision);
+    const full = await this.d.fullScan(ws, name, analysis.revision, signal);
     if (full.status !== 'success') return { ok: false, why: `the full scan of ${name} is ${full.status}` };
     const type = await this.d.sonar.getBranchType(name);
     if (!type.ok) return { ok: false, why: `the branch type could not be read: ${type.error.code}` };

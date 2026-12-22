@@ -24,14 +24,20 @@ export interface AnalysisPort {
     branch: string,
     revision: string,
     logDir: string,
+    signal?: AbortSignal,
   ): Promise<{ analysis: AnalysisResult }>;
 }
-export type FullScan = (ws: Workspace, branch: string, revision: string) => Promise<AnalysisResult>;
+export type FullScan = (
+  ws: Workspace,
+  branch: string,
+  revision: string,
+  signal?: AbortSignal,
+) => Promise<AnalysisResult>;
 
 /** Its own log folder: SonarAnalysis writes fixed file names, and the first scan's files must survive. */
 export const fullScanWith =
   (analysis: () => AnalysisPort, logRoot: string): FullScan =>
-  async (ws, branch, revision) => {
+  async (ws, branch, revision, signal) => {
     const dir = join(logRoot, `${branch}-${revision.slice(0, 12)}`.replace(/[^\w.-]+/g, '_'));
-    return (await analysis().analyse(ws.path, branch, revision, dir)).analysis;
+    return (await analysis().analyse(ws.path, branch, revision, dir, signal)).analysis;
   };

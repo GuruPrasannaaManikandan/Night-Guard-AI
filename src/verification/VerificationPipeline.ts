@@ -56,11 +56,12 @@ export interface PipelineDeps {
       qualityGate: QualityGateResult;
     }>;
   };
-  /** Chetan: RepairService.checkIssueResolved. */
+  /** Chetan: RepairService.checkIssueResolved. It may scan once more, so it can be cancelled too. */
   checkIssueResolved(
     plan: RepairPlan,
     ws: Workspace,
     analysis: AnalysisResult,
+    signal?: AbortSignal,
   ): Promise<IssueResolutionCheck>;
   policy: AcceptancePolicy;
   /** `install` undefined: detected from the lockfile; '' never installs (BuildVerifier.install). */
@@ -242,7 +243,7 @@ export class VerificationPipeline {
         revision,
         sonarStatus: qualityGate.sonarStatus,
       });
-      const issueResolution = await this.d.checkIssueResolved(plan, ws, analysis);
+      const issueResolution = await this.d.checkIssueResolved(plan, ws, analysis, signal);
       stopIfCancelled();
       await emit('verify.issue_resolution', {
         status: issueResolution.resolved,

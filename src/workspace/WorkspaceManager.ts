@@ -151,7 +151,10 @@ export class WorkspaceManager {
 
   /** Reconciliation before every Tirion re-run (Tirion is not idempotent). */
   async reset(ws: Workspace): Promise<void> {
-    await this.g(['reset', '--hard', ws.baseSha], ws.path);
+    // With the repository's own core.fileMode: a `bin` file that an install marked as executable has to be put
+    // back, or the next repair is blamed for it (CHANGE_OUT_OF_SCOPE).
+    const r = await this.o.git.run(ws.path, ['reset', '--hard', ws.baseSha]);
+    if (r.exitCode !== 0) throw new Error(`git reset --hard ${ws.baseSha} failed: ${r.stderr}`);
     await this.g(['clean', '-fdx'], ws.path);
     for (const line of (await this.g(['status', '--porcelain', '--ignored', '-z'], ws.path)).split('\0'))
       if (line) await this.erase(path.join(ws.path, line.slice(3)));

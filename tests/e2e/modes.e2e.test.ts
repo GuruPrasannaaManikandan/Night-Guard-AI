@@ -27,6 +27,18 @@ describe('nightguard run, other modes', () => {
     expect(w.git('branch', '--list', 'nightguard/*')).toContain('nightguard/');
   }, 120_000);
 
+  it('F14: without the long-lived pattern in SonarQube nothing is accepted, and the evidence says why', async () => {
+    w = await World.create({ a: fix('a') }, { limits: { stopWhenIdle: true, maxAttempts: 1 } });
+    w.longLived = /^(branch|release)-.*$/; // SonarQube's default
+    const r = await w.cli(['run']);
+    expect(r.code, r.out).toBe(0);
+    expect(w.task('a').state).toBe('failed');
+    expect(w.pulls).toHaveLength(0);
+    const { reasons, evidence } = w.verified('a', 1);
+    expect(reasons).toEqual(['issue_resolution_inconclusive']);
+    expect(evidence.issueResolution.evidence).toContain('nightguard-full/.*');
+  }, 120_000);
+
   it('PR monitoring and flaky tests run without Omega and are in the report', async () => {
     w = await World.create({ a: fix('a') });
     const pull = {

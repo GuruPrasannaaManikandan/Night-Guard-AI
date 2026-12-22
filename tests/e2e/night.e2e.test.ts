@@ -22,6 +22,19 @@ describe('nightguard run', () => {
     expect(w.task('b').state).toBe('accepted');
     expect(w.task('c')).toMatchObject({ state: 'failed', attempt: 2, stateReason: 'retries_exhausted' });
 
+    // F14: the repair branch gives the quality gate and hides the open issue of `c`; the second scan shows it
+    const branches = (type: string) => w.scans.filter((s) => s.type === type).map((s) => s.branch);
+    expect(branches('SHORT')).toHaveLength(4); // a, b and two attempts at c
+    expect(branches('LONG')).toEqual(
+      branches('SHORT').map((b) => b.replace('nightguard/', 'nightguard-full/')),
+    );
+    expect(w.verified('a', 1).evidence.issueResolution).toMatchObject({ resolved: 'yes' });
+    expect(w.verified('a', 1).evidence.analysis.branch).toMatch(/^nightguard\//);
+    expect(w.verified('c', 2)).toMatchObject({
+      reasons: ['issue_not_resolved'],
+      evidence: { qualityGate: { status: 'passed' }, issueResolution: { resolved: 'no' } },
+    });
+
     // one draft pull request per accepted repair, with exactly the repaired file
     expect(w.pulls.map((p) => p.title).sort()).toEqual([
       'NightGuard: fix typescript:S1128 in src/a.ts',

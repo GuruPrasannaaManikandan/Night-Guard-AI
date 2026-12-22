@@ -54,7 +54,7 @@ async function run(
   let complete = true;
   let branches: Record<string, 'SHORT' | 'LONG'> = { 'nightguard/x': 'LONG' };
   let scanStatus: AnalysisResult['status'] = 'success';
-  const scans: { branch: string; logDir: string }[] = [];
+  const scans: { branch: string; logDir: string; signal?: AbortSignal }[] = [];
   const searched: (string | undefined)[] = [];
   const sonar = {
     searchIssues: async (q: { branch?: string }) => {
@@ -106,8 +106,14 @@ async function run(
       ? {}
       : {
           analysis: () => ({
-            analyse: async (_cwd: string, branch: string, revision: string, logDir: string) => {
-              scans.push({ branch, logDir });
+            analyse: async (
+              _cwd: string,
+              branch: string,
+              revision: string,
+              logDir: string,
+              signal?: AbortSignal,
+            ) => {
+              scans.push({ branch, logDir, ...(signal ? { signal } : {}) });
               return { analysis: { status: scanStatus, projectKey: 'p', branch, revision } };
             },
           }),
@@ -346,6 +352,12 @@ describe('tech-debt repair through the engine', () => {
     expect(await check({ pullRequest: '7' })).toMatchObject({ resolved: 'no' });
     r.setOpen([]);
     expect(await check()).toMatchObject({ resolved: 'yes' });
+
+    // `nightguard stop` and the time limit of the verification end the second scan as well
+    const { signal } = new AbortController();
+    const done: AnalysisResult = { status: 'success', projectKey: 'p', revision: 'rev' };
+    await r.mine.repair.checkIssueResolved(r.plan, ws, done, signal);
+    expect(r.scans.at(-1)?.signal).toBe(signal);
 
     r.setBranches({ 'nightguard/x': 'SHORT', [full]: 'LONG' }, 'failed');
     expect(await check()).toMatchObject({ resolved: 'inconclusive' });

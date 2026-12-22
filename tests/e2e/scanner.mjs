@@ -12,6 +12,6 @@ if (args[0] === '--version') {
 const d = Object.fromEntries(args.filter((a) => a.startsWith('-D')).map((a) => a.slice(2).split(/=(.*)/s)));
 if (!process.env.SONAR_TOKEN || process.env.GITHUB_TOKEN) process.exit(3); // gets its own token and no other
 const q = new URLSearchParams({ branch: d['sonar.branch.name'], dir: process.cwd() });
-await fetch(`${d['sonar.host.url']}/test/analysed?${q}`);
+const { ceTaskId } = await (await fetch(`${d['sonar.host.url']}/test/analysed?${q}`)).json();
 mkdirSync(d['sonar.working.directory'], { recursive: true });
-writeFileSync(join(d['sonar.working.directory'], 'report-task.txt'), 'ceTaskId=CE1\n');
+writeFileSync(join(d['sonar.working.directory'], 'report-task.txt'), `ceTaskId=${ceTaskId}\n`);

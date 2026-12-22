@@ -11,11 +11,12 @@ const SCANNER_TIMEOUT_SEC = 900; // SonarAnalysis default (doc 03 §2.3)
 
 /**
  * The longest one verification can take when every step uses its own limit: install, build and tests, install
- * and tests again for the baseline, the scan with its pull-request fallback, and the quality gate poll.
+ * and tests again for the baseline, the scan with its pull-request fallback and the quality gate poll, and the
+ * second scan of F14 with its own poll.
  * It only stops a verification that hangs; each step is stopped by its own limit first.
  */
 function verificationTimeout(commandSec: number, qualityGateSec: number): number {
-  return 5 * commandSec + 2 * SCANNER_TIMEOUT_SEC + qualityGateSec;
+  return 5 * commandSec + 3 * SCANNER_TIMEOUT_SEC + 2 * qualityGateSec;
 }
 
 export const DEFAULT_LIMITS: ExecutionLimits = {

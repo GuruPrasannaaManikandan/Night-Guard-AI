@@ -19,6 +19,7 @@ export interface RepairService {
     plan: RepairPlan,
     ws: Workspace,
     analysis: AnalysisResult,
+    signal?: AbortSignal,
   ): Promise<IssueResolutionCheck>;
 }
 

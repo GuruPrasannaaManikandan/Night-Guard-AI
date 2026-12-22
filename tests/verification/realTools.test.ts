@@ -4,7 +4,15 @@
  * leftovers of earlier runs. Real git repositories, worktrees and processes; no network.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { BranchInfo } from '../../src/contracts/repository.js';
@@ -298,6 +306,21 @@ describe('WorkspaceManager over several runs', () => {
     expect(existsSync(clean)).toBe(false);
     expect(readFileSync(join(outside, 'keep.txt'), 'utf8')).toBe('x');
   }, 30_000);
+
+  it.skipIf(process.platform === 'win32')(
+    'a reset puts file modes back: an install marks `bin` files as executable',
+    async () => {
+      const t = target({ 'cli.cjs': '#!/usr/bin/env node\n' });
+      const m = t.manager();
+      const ws = await created(m, task('modes'), t.sha);
+      const bin = join(ws.path, 'cli.cjs');
+      chmodSync(bin, 0o755);
+      await m.reset(ws);
+      expect(statSync(bin).mode & 0o111).toBe(0);
+      expect(execFileSync('git', ['status', '--porcelain'], { cwd: ws.path, encoding: 'utf8' })).toBe('');
+    },
+    30_000,
+  );
 
   it('takes over its own worktree when the process died before recording it', async () => {
     const t = target();

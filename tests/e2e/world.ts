@@ -26,6 +26,7 @@ import type { ExecutionEvent } from '../../src/contracts/events.js';
 import type { RunState } from '../../src/contracts/persistence.js';
 import type { MorningReport } from '../../src/contracts/report.js';
 import type { Task } from '../../src/contracts/tasks.js';
+import type { VerificationResult } from '../../src/contracts/verification.js';
 import { TOOL_NAMES } from '../../src/agents/definitions.js';
 import { nodeArgs } from '../helpers/build.js';
 
@@ -104,7 +105,10 @@ export class World {
   refusePulls = false;
   /** Extra check runs per commit, for PR monitoring. */
   checks: { id: number; name: string; status: string; conclusion: string | null }[] = [];
-  private readonly analysed = new Map<string, string[]>();
+  /** The project's pattern for long-lived branches; what they do: docs/evidence/spikes/sonar-branches.md. */
+  longLived = /^((branch|release)-.*|nightguard-full\/.*)$/;
+  /** Every scan in order, with the branch type SonarQube gave it and the issues that are still in the code. */
+  readonly scans: { branch: string; type: 'SHORT' | 'LONG'; issues: string[] }[] = [];
   private server!: Server;
   private url = '';
   private bin!: ReturnType<typeof programs>;
@@ -230,6 +234,10 @@ export class World {
     return JSON.parse(readFileSync(join(this.runDir(runId), file), 'utf8')) as T;
   }
   state = (runId?: string): RunState => this.read('state.json', runId);
+  /** The stored verification of one attempt at the issue of one file. */
+  verified(file: string, attempt: number): VerificationResult {
+    return this.read(`verification/x-${this.task(file).taskId}-${attempt}-verify/result.json`);
+  }
   report = (runId?: string): MorningReport => this.read('report.json', runId);
   task(file: string, runId?: string): Task {
     const t = Object.values(this.state(runId).tasks).find((x) => x.issueId === `sonar:K${file}`);
@@ -354,8 +362,11 @@ export class World {
         // the analysis sees the content at the time of the scan
         const dir = p('dir') as string;
         const issues = open((f) => readFileSync(join(dir, f), 'utf8')).map((i) => i.key);
-        this.analysed.set(p('branch') as string, issues);
-        return send({});
+        const branch = p('branch') as string;
+        const type = // decided by the first scan of a branch
+          this.scans.find((s) => s.branch === branch)?.type ??
+          (this.longLived.test(branch) ? 'LONG' : 'SHORT');
+        return send({ ceTaskId: `CE${this.scans.push({ branch, type, issues })}` });
       }
       case '/api/authentication/validate':
         return send({ valid: true });
@@ -364,13 +375,24 @@ export class World {
       case '/api/rules/show':
         return send({ rule: { key: p('key'), name: 'Unused import', mdDesc: 'Remove it.' } });
       case '/api/ce/task':
-        return send({ task: { id: 'CE1', status: 'SUCCESS', analysisId: 'AN1' } });
-      case '/api/qualitygates/project_status':
-        return send({ projectStatus: { status: 'OK', conditions: [] } });
+        return send({ task: { id: p('id'), status: 'SUCCESS', analysisId: p('id')?.replace('CE', 'AN') } });
+      case '/api/qualitygates/project_status': {
+        // the first scan of a long-lived branch has no quality gate
+        const scan = this.scans[Number(p('analysisId')?.slice(2)) - 1];
+        return send({ projectStatus: { status: scan?.type === 'LONG' ? 'NONE' : 'OK', conditions: [] } });
+      }
+      case '/api/project_branches/list':
+        return send({
+          branches: [{ name: 'main', isMain: true, type: 'LONG' }, ...this.scans].map((b) => ({
+            name: 'branch' in b ? b.branch : b.name,
+            type: b.type,
+          })),
+        });
       case '/api/issues/search': {
+        // Issues that main has too are not listed on a short-lived branch; an unknown branch has none.
         const on = p('branch');
-        const known = on ? this.analysed.get(on) : undefined;
-        if (on && !known) return send({ errors: [{ msg: `no branch ${on}` }] }, 404);
+        const scan = this.scans.findLast((s) => s.branch === on);
+        const known = !on ? undefined : scan?.type === 'LONG' ? scan.issues : [];
         const issues = open((f) => this.git('show', `main:${f}`))
           .filter((i) => !known || known.includes(i.key))
           .filter((i) => p('componentKeys') === 'target' || p('componentKeys') === i.component);
