@@ -1,4 +1,5 @@
 /** Wires doc 02's services for one run. The CLI spreads the result into `RunServices`. */
+import { join } from 'node:path';
 import type { RunId } from '../contracts/common.js';
 import type { NightGuardConfig } from '../contracts/config.js';
 import type { EventBus } from '../contracts/events.js';
@@ -19,6 +20,8 @@ import {
 } from '../maintenance/index.js';
 import type { IssueService, Prioritiser, RepairPlanner, RiskAssessor } from '../maintenance/index.js';
 import { ChangeDetector } from './ChangeDetector.js';
+import { fullScanWith } from './fullScan.js';
+import type { AnalysisPort } from './fullScan.js';
 import { TirionRepairService } from './RepairService.js';
 import type { RepairService } from './types.js';
 
@@ -31,6 +34,12 @@ export interface TechDebtServicesInput {
   redactor: RedactorPort;
   /** Commands found by the scanner, used where the configuration names none. */
   detectedCommands?: { build?: string; test?: string };
+  /**
+   * Deeraj's `SonarAnalysis`, for the scan that shows whether the issue is gone. A function, because
+   * `SonarAnalysis` itself needs `sonar` from this result. Without it no repair can be accepted unless
+   * the repair branch is long-lived.
+   */
+  analysis?: () => AnalysisPort;
   /** For tests. */
   sonar?: SonarClient;
   tirion?: CliTirionAdapter;
@@ -85,6 +94,7 @@ export function createTechDebtServices(i: TechDebtServicesInput): TechDebtServic
       prompts: new TemplatePromptBuilder({ runId, runsDir, commands }),
       changes: new ChangeDetector({ protectedPaths, redactor }),
       timeoutSec: config.tirion.timeoutSec,
+      ...(i.analysis ? { fullScan: fullScanWith(i.analysis, join(runsDir, runId, 'sonar-full')) } : {}),
     }),
   };
 }

@@ -61,6 +61,23 @@ describe('HttpSonarClient', () => {
     expect(urls[0]?.searchParams.get('component')).toBe('org_demo');
   });
 
+  it('reads the branch type; an unknown branch is not an empty one', async () => {
+    // Shape recorded from sonarcloud.io for demo-target, 2026-12-22 (fields shortened).
+    const branches = [
+      { name: 'nightguard/manual/branch-scan-1', isMain: false, type: 'SHORT', mergeBranch: 'main' },
+      { name: 'main', isMain: true, type: 'LONG', status: { qualityGateStatus: 'OK' } },
+      { name: 'odd', type: 'NEW_KIND' },
+    ];
+    const { c, urls } = await client((_u, res) => send(res, 200, { branches }));
+    const of = async (n: string) => (await c.getBranchType(n)) as { value?: string };
+    expect((await of('nightguard/manual/branch-scan-1')).value).toBe('SHORT');
+    expect((await of('main')).value).toBe('LONG');
+    expect((await of('odd')).value).toBe('unknown');
+    expect(await of('never-scanned')).toEqual({ ok: true, value: undefined });
+    expect(urls[0]?.pathname).toBe('/api/project_branches/list');
+    expect(urls[0]?.searchParams.get('project')).toBe('org_demo');
+  });
+
   it.each([
     [401, 'SONAR_AUTH_FAILED', 0],
     [403, 'SONAR_FORBIDDEN', 0],
