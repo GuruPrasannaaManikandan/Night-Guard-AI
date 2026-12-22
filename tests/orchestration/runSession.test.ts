@@ -101,6 +101,24 @@ describe('runSession lifecycle', () => {
     expect(readdirSync(s.input.locksDir).filter((f) => f.endsWith('.lock'))).toEqual([]);
   });
 
+  it('C23: an accepted repair whose publishing failed ⇒ exit 1 and named, never a clean success', async () => {
+    const s = setup({ issues: [issue('A'), issue('B')] });
+    const create = s.services.prs.createForAcceptedTask.bind(s.services.prs);
+    s.services.prs.createForAcceptedTask = async (t, r) =>
+      t.issueId === 'sonar:A'
+        ? { ok: false, error: makeError('PR_CREATE_FAILED', 'GitHub is down', 'test', 'pr') }
+        : create(t, r);
+    const out = await runSession(s.input);
+    const tasks = Object.values(stateOfRun(s.store)?.tasks ?? {});
+    const failed = tasks.find((t) => t.issueId === 'sonar:A');
+    expect(tasks.map((t) => t.state)).toEqual(['accepted', 'accepted']);
+    expect(failed?.lastError?.code).toBe('PR_CREATE_FAILED');
+    expect(out).toMatchObject({ state: 'completed', exitCode: 1, unpublished: [failed?.taskId] });
+    expect(s.store.eventsOf('session.completed')[0]?.data).toMatchObject({
+      summary: { unpublished: [failed?.taskId] },
+    });
+  });
+
   it('Omega init failure ⇒ failed_to_start (never running), exit 3, lock released', async () => {
     const s = setup({ model: '', providers: [] });
     const out = await runSession(s.input);

@@ -225,12 +225,14 @@ export class RepairStage implements StageExecutor<RepairInput, RepairOutput> {
     let workspace: Workspace;
     if (input.task.workspace) {
       workspace = input.task.workspace;
-      await this.deps.workspaces.reset(workspace);
     } else {
       const ws = await this.deps.workspaces.create(input.task, input.baseSha);
       if (!ws.ok) return fail(ws.error);
       workspace = ws.value;
     }
+    // Always, also after `create`: it returns the existing worktree when an earlier process was killed in the
+    // middle of this repair, with that process's partial edits still in it.
+    await this.deps.workspaces.reset(workspace);
     const prepared = await this.deps.repair.prepare(input.plan, workspace, ctx.attempt);
     if (!prepared.ok) return fail(prepared.error);
     const inv = prepared.value.invocation;
@@ -323,6 +325,18 @@ export class VerifyStage implements StageExecutor<VerifyInputs, VerificationResu
           makeError('AGENT_RUN_FAILED', 'verification result is for another task', C, 'verify', {
             runId: ctx.runId,
           }),
+        );
+      }
+      if (result.executionId !== ctx.executionId) {
+        // Accepting it would leave the task pointing at a result nobody can find: no PR, no error until then.
+        return fail(
+          makeError(
+            'AGENT_RUN_FAILED',
+            `verification result is for execution ${result.executionId}, expected ${ctx.executionId}`,
+            C,
+            'verify',
+            { runId: ctx.runId, taskId: result.taskId },
+          ),
         );
       }
       return ok(result);
