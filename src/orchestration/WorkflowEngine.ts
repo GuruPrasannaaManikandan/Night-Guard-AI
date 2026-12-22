@@ -220,26 +220,67 @@ export class WorkflowEngine {
   /** A task accepted before a crash whose PR was never created. A failure is recorded, never swallowed. */
   private async publishRecovered(t: Task): Promise<void> {
     const { runId, bus } = this.d;
-    const result = t.lastExecutionId
-      ? await this.d.verificationResults?.read(runId, t.lastExecutionId)
-      : undefined;
-    if (t.workspace && result?.decision === 'accepted' && result.taskId === t.taskId) {
-      return this.publish(t, t.workspace, result);
+    let result: VerificationResult | undefined;
+    let readError: unknown;
+    try {
+      if (t.lastExecutionId) result = await this.d.verificationResults?.read(runId, t.lastExecutionId);
+    } catch (err) {
+      readError = err;
     }
+    // Only the result of the execution that accepted this task may be published.
+    const matches =
+      result?.decision === 'accepted' &&
+      result.taskId === t.taskId &&
+      result.executionId === t.lastExecutionId;
+    if (t.workspace && result && matches) return this.publish(t, t.workspace, result);
     const why = !this.d.verificationResults
       ? 'no VerificationResultReader is configured'
       : !t.workspace
         ? 'the task has no workspace'
-        : 'its accepted VerificationResult could not be read';
+        : readError !== undefined
+          ? `reading its VerificationResult failed: ${readError instanceof Error ? readError.message : String(readError)}`
+          : !result
+            ? `no VerificationResult is stored for ${t.lastExecutionId ?? 'the task'}`
+            : `the stored VerificationResult (${result.decision}, ${result.taskId}, ${result.executionId}) is not the accepted result of ${String(t.lastExecutionId)}`;
     const error = makeError(
       'PR_CREATE_FAILED',
       `task was accepted before the crash but its PR cannot be created: ${why}`,
       C,
       'publishRecovered',
-      { runId, taskId: t.taskId },
+      { runId, taskId: t.taskId, ...(readError !== undefined ? { cause: readError } : {}) },
     );
     await this.recordPublish(t.taskId, fail(error));
     await bus.emit({ runId, type: 'pr.failed', taskId: t.taskId, status: 'failed', error, data: {} });
+  }
+
+  /**
+   * F45 on resume: a prerequisite may have ended `failed` / `awaiting_human_review` during recovery, or just
+   * before the crash. Its dependents were not skipped then (the graph is only rebuilt when the loop starts).
+   */
+  private async skipDoomedDependents(state: RunState): Promise<void> {
+    for (const t of Object.values(state.tasks)) {
+      if (isTerminal(t.state)) await this.afterTerminal(t.taskId, t.state);
+    }
+  }
+
+  /**
+   * True when the resumed run must discover again now: its last discovery cycle was cut short by the crash
+   * or a stop, or no cycle ever finished. A cycle still recorded `running` belongs to the dead process and
+   * is closed as `interrupted`. Tasks it already registered are linked, not duplicated (TaskRegistry).
+   */
+  private async discoveryCutShort(state: RunState): Promise<boolean> {
+    const cycles = Object.values(state.discoveries).sort((a, b) => a.cycle - b.cycle);
+    if (cycles.some((c) => c.state === 'running')) {
+      await this.d.store.update(this.d.runId, (s) => {
+        for (const c of Object.values(s.discoveries)) {
+          if (c.state !== 'running') continue;
+          c.state = 'interrupted';
+          c.endedAt = new Date(this.now()).toISOString();
+        }
+      });
+    }
+    const last = cycles.at(-1)?.state;
+    return last === 'running' || last === 'interrupted' || !cycles.some((c) => c.state === 'completed');
   }
 
   private async requeueRecovered(t: Task, keepAttempt: boolean): Promise<void> {
@@ -385,7 +426,8 @@ export class WorkflowEngine {
     this.cycle = Object.keys(state.discoveries).length;
     this.graph.add(Object.values(state.tasks));
 
-    if (!resuming || this.cycle === 0) {
+    if (resuming) await this.skipDoomedDependents(state);
+    if (!resuming || (await this.discoveryCutShort(state))) {
       const first = await this.discover();
       if (!first && Object.keys((await this.load()).tasks).length === 0 && !this.stopReason) {
         return this.finish({ state: 'failed', reason: 'initial discovery failed' });

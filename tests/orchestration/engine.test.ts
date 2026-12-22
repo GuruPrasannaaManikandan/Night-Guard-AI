@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { Result } from '../../src/contracts/common.js';
-import type { ExecutionLimits } from '../../src/contracts/orchestration.js';
+import type { DiscoveryCycle, ExecutionLimits } from '../../src/contracts/orchestration.js';
 import type { Task } from '../../src/contracts/tasks.js';
 import type { VerificationResult } from '../../src/contracts/verification.js';
 import { makeError, ok } from '../../src/core/errors.js';
@@ -953,6 +953,29 @@ describe('Audit 2026-12-22: a run never reports success over lost work, and resu
       expect(r.timeline).toHaveLength(0);
     });
 
+    it('a reader that throws ⇒ the reason is on the task and in pr.failed, not only recovery.failed', async () => {
+      const { r, id, out } = await accepted(async () => {
+        throw new Error('EIO: injected');
+      });
+      expect(out.state).toBe('completed');
+      expect(stateOf(r.store, id)?.lastError).toMatchObject({
+        code: 'PR_CREATE_FAILED',
+        message: expect.stringContaining('EIO: injected') as string,
+      });
+      expect(r.store.eventsOf('pr.failed')).toHaveLength(1);
+      expect(r.store.eventsOf('recovery.failed')).toHaveLength(0);
+    });
+
+    it('an accepted result of another execution of the same task is never published', async () => {
+      const { r, id } = await accepted(async (_run, executionId) => ({
+        ...verdict({ taskId: id_(executionId), attempt: 1 } as Task, 'accepted'),
+        executionId: executionIdOf(id_(executionId), 2, 'verify'),
+      }));
+      expect(r.svc.calls.some((c) => c.startsWith('pr:'))).toBe(false);
+      expect(stateOf(r.store, id)?.pullRequest).toBeUndefined();
+      expect(stateOf(r.store, id)?.lastError?.message).toMatch(/not the accepted result/);
+    });
+
     it('no usable stored result ⇒ no PR is invented: pr.failed and lastError say why', async () => {
       for (const reader of [undefined, async () => undefined]) {
         const { r, id } = await accepted(reader);
@@ -962,6 +985,85 @@ describe('Audit 2026-12-22: a run never reports success over lost work, and resu
         expect(r.svc.calls.some((c) => c.startsWith('pr:'))).toBe(false);
       }
     });
+  });
+});
+
+describe('Audit a6c9e36: resume leaves nothing behind', () => {
+  it.each(['failed', 'awaiting_human_review', 'retries exhausted by the engine'])(
+    'prerequisite ends %s during recovery ⇒ dependents skipped (transitively), other work done',
+    async (how) => {
+      let ids: Record<string, string> = {};
+      const r = await run({
+        issues: [[]],
+        recoveryApply: async ({ sm }) => {
+          const a = ids.A as string;
+          await sm.transition(RUN_ID, a, 'assigned');
+          await sm.transition(RUN_ID, a, 'running');
+          await sm.transition(RUN_ID, a, 'interrupted');
+          if (how === 'awaiting_human_review')
+            return void (await sm.transition(RUN_ID, a, how, { recovery: true, reason: 'needs_human' }));
+          await sm.transition(RUN_ID, a, 'retry_pending', { recovery: true });
+          if (how === 'failed') await sm.transition(RUN_ID, a, how, { reason: 'retries_exhausted' });
+        },
+      });
+      ids = await seed(r, ['A', 'B', 'C', 'D']);
+      const after = (key: string) => [
+        { taskId: ids[key] as string, reason: 'explicit' as const, requiredState: 'accepted' as const },
+      ];
+      await r.store.update(RUN_ID, (s) => {
+        (s.tasks[ids.A as string] as Task).attempt = 2; // last attempt
+        (s.tasks[ids.B as string] as Task).dependsOn = after('A');
+        (s.tasks[ids.C as string] as Task).dependsOn = after('B');
+      });
+      const out = await r.engine.resume(session(), RECORD());
+      expect(out).toMatchObject({ state: 'completed', reason: 'idle' });
+      for (const k of ['B', 'C'])
+        expect(stateOf(r.store, ids[k])).toMatchObject({
+          state: 'skipped',
+          stateReason: 'DEPENDENCY_FAILED',
+        });
+      expect(stateOf(r.store, ids.D)?.state).toBe('accepted');
+    },
+  );
+
+  const cycle = (n: number, state: DiscoveryCycle['state']): DiscoveryCycle => ({
+    discoveryTaskId: discoveryTaskIdOf(RUN_ID, n),
+    runId: RUN_ID,
+    cycle: n,
+    state,
+    startedAt: new Date().toISOString(),
+    createdTaskIds: [],
+    linkedTaskIds: [],
+  });
+  const resumed = async (cycles: DiscoveryCycle[]) => {
+    const r = await run({ issues: [[{ key: 'A' }]], recoveryApply: async () => undefined });
+    await r.store.update(RUN_ID, (s) => {
+      for (const c of cycles) s.discoveries[c.discoveryTaskId] = c;
+    });
+    const out = await r.engine.resume(session(), RECORD());
+    const found = Object.values(r.store.states.get(RUN_ID)?.discoveries ?? {}).map((c) => c.state);
+    return { r, out, found };
+  };
+
+  it.each(['running', 'interrupted', 'failed'] as const)(
+    'the only discovery cycle was left %s ⇒ resume discovers again and does the work',
+    async (state) => {
+      const { r, out, found } = await resumed([cycle(1, state)]);
+      expect(out).toMatchObject({ state: 'completed', reason: 'idle' });
+      expect(found).toEqual([state === 'running' ? 'interrupted' : state, 'completed']);
+      expect(stateOf(r.store, r.taskIds.A)?.state).toBe('accepted');
+    },
+  );
+
+  it('a later cycle cut short is repeated; a finished discovery is not', async () => {
+    expect((await resumed([cycle(1, 'completed'), cycle(2, 'running')])).found).toEqual([
+      'completed',
+      'interrupted',
+      'completed',
+    ]);
+    const done = await resumed([cycle(1, 'completed')]);
+    expect(done.found).toEqual(['completed']);
+    expect(done.r.timeline).toHaveLength(0);
   });
 });
 const id_ = (executionId: string) => executionId.replace(/^x-/, '').replace(/-1-verify$/, '');
