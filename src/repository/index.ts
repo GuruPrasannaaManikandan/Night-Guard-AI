@@ -1,0 +1,10 @@
+export { ExecaGit, defaultGit } from './git.js';
+export type { Git, GitCommandResult, GitRunOptions } from './git.js';
+export { LocalRepositoryAdapter, computeRepositoryId } from './RepositoryAdapter.js';
+export type { RepositoryAdapter } from './RepositoryAdapter.js';
+export { DefaultRepositoryScanner } from './RepositoryScanner.js';
+export type { RepositoryScanner, ScanOptions } from './RepositoryScanner.js';
+export { DefaultBranchDetector } from './BranchDetector.js';
+export type { BranchDetector, BranchDetectOptions } from './BranchDetector.js';
+export { DefaultHealthAnalyzer } from './HealthAnalyzer.js';
+export type { HealthAnalyzer, SonarHealthInput } from './HealthAnalyzer.js';

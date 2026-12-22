@@ -9,6 +9,9 @@
   "engines": {
     "node": ">=22.18.0"
   },
+  "bin": {
+    "nightguard": "./dist/cli.js"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -18,7 +21,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "schemas"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -30,10 +34,24 @@
     "test:watch": "vitest",
     "test:live": "vitest run tests/live",
     "deps:circular": "madge --circular --extensions ts --ts-config tsconfig.json src",
+    "schemas:generate": "node --experimental-transform-types --import ./tests/fixtures/register-ts.mjs scripts/generate-schemas.ts",
+    "validate-logs": "node --experimental-transform-types --import ./tests/fixtures/register-ts.mjs scripts/validate-logs.ts",
+    "compare-report": "node --experimental-transform-types --import ./tests/fixtures/register-ts.mjs scripts/compare-report.ts",
     "validate": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm deps:circular && pnpm test && pnpm build"
   },
   "dependencies": {
     "@future-agi/omega-core": "1.9.0",
+    "@octokit/plugin-retry": "8.1.1",
+    "@octokit/plugin-throttling": "11.0.5",
+    "@octokit/rest": "22.0.1",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
+    "commander": "15.1.0",
+    "dotenv": "18.0.10",
+    "execa": "10.2.1",
+    "fast-glob": "3.3.3",
+    "ignore": "7.0.18",
+    "pino": "10.4.0",
     "ulid": "3.0.2",
     "zod": "4.6.7"
   },

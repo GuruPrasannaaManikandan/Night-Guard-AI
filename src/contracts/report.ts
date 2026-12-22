@@ -7,8 +7,10 @@ import type { RecoveryRecord } from './persistence.js';
 import type { TaskState } from './tasks.js';
 import type {
   AnalysisResult,
+  CheckResult,
   CheckStatus,
   IssueResolutionCheck,
+  PullRequestRecord,
   PullRequestRef,
   QualityGateResult,
 } from './verification.js';
@@ -23,6 +25,64 @@ export type Outcome =
   | 'not_attempted'
   | 'unavailable'
   | 'pending';
+
+export interface TaskSummary {
+  total: number;
+  byState: Record<TaskState, number>;
+}
+
+export interface FailureAnalysis {
+  prNumber?: number;
+  sha: string;
+  check: CheckResult;
+  failingStep?: string;
+  logExcerpt: string;
+  retrieval: 'complete' | 'unavailable';
+  reason?: string;
+}
+
+export interface DiagnosisHypothesis {
+  text: string;
+  confidence: number;
+  evidenceRefs: string[];
+}
+
+export interface Diagnosis {
+  observedError: string;
+  evidenceRefs: string[];
+  hypotheses: DiagnosisHypothesis[];
+  confirmedCause: string | null;
+}
+
+export interface PrChangeEvent {
+  type: 'opened' | 'updated' | 'closed';
+  prNumber: number;
+  pr: PullRequestRecord;
+  previous?: PullRequestRecord;
+  detectedAt: ISODateTime;
+}
+
+export interface PrSnapshot {
+  capturedAt: ISODateTime;
+  repository: string;
+  pullRequests: Record<number, PullRequestRecord>;
+}
+
+export interface PrSummary {
+  pr: PullRequestRecord;
+  failures: FailureAnalysis[];
+  diagnosis?: Diagnosis;
+  repairs: {
+    status: 'not_attempted' | 'succeeded' | 'failed';
+    reason?: string;
+    branch?: string;
+    prUrl?: string;
+  }[];
+  changedFiles: string[];
+  verification: { name: string; status: CheckResult['status'] }[];
+  unresolved: string[];
+  outcome: Outcome;
+}
 
 export interface MorningReport {
   reportVersion: 1;

@@ -18,6 +18,24 @@ export interface GitHubRepository {
   defaultBranch: string;
   private: boolean;
   htmlUrl: string;
+  permissions?: {
+    admin?: boolean;
+    maintain?: boolean;
+    push?: boolean;
+    triage?: boolean;
+    pull?: boolean;
+  };
+}
+export type ManifestKind = 'npm' | 'maven' | 'gradle' | 'python' | 'go' | 'sonar' | 'other';
+export interface RepositoryHealthItem {
+  metric: string;
+  value: number | string | boolean | null;
+  status: 'measured' | 'unavailable' | 'not_configured';
+  source: string;
+}
+export interface RepositoryHealth {
+  generatedAt: ISODateTime;
+  items: RepositoryHealthItem[];
 }
 export interface BranchInfo {
   current: string | null;

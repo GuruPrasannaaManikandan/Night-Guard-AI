@@ -100,6 +100,7 @@ export interface PullRequestRef {
 export interface PullRequestRecord {
   number: number;
   title: string;
+  body?: string;
   head: string;
   base: string;
   author: string;
