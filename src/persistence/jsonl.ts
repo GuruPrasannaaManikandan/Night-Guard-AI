@@ -45,9 +45,23 @@ export async function appendJsonl(file: string, record: unknown): Promise<void> 
   await fs.appendFile(file, JSON.stringify(record) + '\n', { encoding: 'utf8', flag: 'a' });
 }
 
-/** Removes a truncated final line so the next append starts on a fresh line. */
+/**
+ * Makes the next append start on a fresh line after a crash mid-append: a complete record that only lost its
+ * newline is kept, a truncated one is removed. Call it only from the process that owns the file: from a reader
+ * it could cut a line another process is still writing.
+ */
 export async function repairTail(file: string): Promise<void> {
-  const text = await fs.readFile(file, 'utf8').catch(() => '');
+  const text = await fs.readFile(file, 'utf8').catch((e: unknown) => {
+    if (code(e) === 'ENOENT') return '';
+    throw e;
+  });
   if (text.length === 0 || text.endsWith('\n')) return;
+  try {
+    JSON.parse(text.slice(text.lastIndexOf('\n') + 1));
+    await fs.appendFile(file, '\n');
+    return;
+  } catch (e) {
+    if (!(e instanceof SyntaxError)) throw e;
+  }
   await fs.truncate(file, Buffer.byteLength(text.slice(0, text.lastIndexOf('\n') + 1)));
 }

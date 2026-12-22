@@ -52,14 +52,61 @@ describe('FileStateStore (F63)', () => {
     await fs.appendFile(ev, '{"seq":3,"ty');
     const warnings: string[] = [];
     const s2 = new FileStateStore({ runsDir, warn: (m) => warnings.push(m) });
+    const onDisk = await fs.readFile(ev, 'utf8');
     await s2.load(RUN_ID);
+    expect(await eventTypes(s2)).toHaveLength(2);
     expect(warnings[0]).toMatch(/truncated/);
+    expect(await fs.readFile(ev, 'utf8')).toBe(onDisk); // reading never edits a log its owner may be writing
     expect((await s2.appendEvent({ runId: RUN_ID, type: 'task.started', data: {} })).seq).toBe(3);
     const after: string[] = [];
     for await (const e of s2.readEvents(RUN_ID, { afterSeq: 2 })) after.push(e.type);
     expect(after).toEqual(['task.started']);
     await fs.writeFile(ev, 'garbage\n{"seq":1}\n');
-    await expect(new FileStateStore({ runsDir }).load(RUN_ID)).rejects.toThrow(/STATE_CORRUPT/);
+    await expect(eventTypes(new FileStateStore({ runsDir }))).rejects.toThrow(/STATE_CORRUPT/);
+  });
+
+  it('a crash that lost only the newline, or cut a history line, does not corrupt the log on the next append', async () => {
+    const { bus, store, runsDir } = await fileHarness();
+    await bus.emit({ runId: RUN_ID, type: 'task.created', data: {} });
+    const ev = path.join(runsDir, RUN_ID, 'events.jsonl');
+    await fs.writeFile(ev, (await fs.readFile(ev, 'utf8')).trimEnd()); // complete record, no newline
+    const rec = { runId: RUN_ID, taskId: task('a').taskId, attempt: 1 } as never;
+    await store.appendHistory(rec);
+    await fs.appendFile(path.join(runsDir, RUN_ID, 'history.jsonl'), '{"runId":"ng');
+
+    const s2 = new FileStateStore({ runsDir });
+    expect((await s2.appendEvent({ runId: RUN_ID, type: 'task.started', data: {} })).seq).toBe(2);
+    expect(await eventTypes(s2)).toEqual(['task.created', 'task.started']);
+    await s2.appendHistory(rec);
+    expect(await s2.listHistory({ runId: RUN_ID })).toHaveLength(2);
+  });
+
+  it('load() running alongside updates and events loses nothing and repeats no seq', async () => {
+    const { store } = await fileHarness();
+    const ts = Array.from({ length: 40 }, (_, i) => task(`l${i}`));
+    await Promise.all(
+      ts.flatMap((t) => [
+        store.update(RUN_ID, (s) => void (s.tasks[t.taskId] = t)),
+        store.load(RUN_ID),
+        store.appendEvent({ runId: RUN_ID, type: 'task.created', data: {} }),
+      ]),
+    );
+    store.forget(RUN_ID);
+    const r = await store.load(RUN_ID);
+    expect(r.ok && Object.keys(r.value.tasks)).toHaveLength(40);
+    const seqs: number[] = [];
+    for await (const e of store.readEvents(RUN_ID)) seqs.push(e.seq);
+    expect(seqs).toEqual(ts.map((_, i) => i + 1));
+  });
+
+  it('an update succeeds while another process briefly holds state.json open (Windows sharing)', async () => {
+    const { store, runsDir } = await fileHarness();
+    const fh = await fs.open(path.join(runsDir, RUN_ID, 'state.json'), 'r');
+    setTimeout(() => void fh.close(), 200);
+    const t = task('held');
+    await store.update(RUN_ID, (s) => void (s.tasks[t.taskId] = t));
+    const r = await new FileStateStore({ runsDir }).load(RUN_ID);
+    expect(r.ok && r.value.tasks[t.taskId]?.taskId).toBe(t.taskId);
   });
 
   it('serialises concurrent updates per run', async () => {
@@ -101,6 +148,16 @@ describe('Checkpoints (F64)', () => {
     await store.writeCheckpoint(RUN_ID, 'periodic');
     await fs.appendFile(path.join(runsDir, RUN_ID, 'checkpoints', '2.state.json'), ' ');
     expect((await store.latestCheckpoint(RUN_ID))?.seq).toBe(1);
+  });
+
+  it('checkpoint directory unusable (any OS) → CHECKPOINT_WRITE_FAILED + checkpoint.failed', async () => {
+    const { store, runsDir } = await fileHarness();
+    const dir = path.join(runsDir, RUN_ID, 'checkpoints');
+    await fs.rm(dir, { recursive: true });
+    await fs.writeFile(dir, 'not a directory');
+    const r = await store.writeCheckpoint(RUN_ID, 'periodic');
+    expect(!r.ok && r.error.code).toBe('CHECKPOINT_WRITE_FAILED');
+    expect(await eventTypes(store)).toContain('checkpoint.failed');
   });
 
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(

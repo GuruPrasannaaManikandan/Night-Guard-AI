@@ -80,6 +80,34 @@ describe('WorkspaceManager (F61)', () => {
     expect((await m.snapshot()).defaultSha).toBe(sha);
   }, 60_000);
 
+  it('push twice pushes once (ledger), never forces, and refuses a non-repair branch (F71)', async () => {
+    const { dir, sha } = repo();
+    const origin = tmpDir('ng-origin-');
+    execFileSync('git', ['init', '-q', '--bare', origin]);
+    execFileSync('git', ['remote', 'add', 'origin', origin], { cwd: dir });
+    const pushes: string[][] = [];
+    const m = new WorkspaceManager({
+      targetRepo: dir,
+      worktreesDir: tmpDir('ng-wt-'),
+      defaultBranch: 'main',
+      git: {
+        run: (cwd, args) => {
+          if (args[0] === 'push') pushes.push(args);
+          return testGit.run(cwd, args);
+        },
+      },
+      ledger: new FileIdempotencyLedger(path.join(tmpDir(), 'l.json')),
+    });
+    const r = await m.create(task('push', { state: 'running' }), sha);
+    if (!r.ok) throw new Error(r.error.message);
+    expect((await m.push(r.value)).ok).toBe(true);
+    expect((await m.push(r.value)).ok).toBe(true);
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0]!.some((a) => a.startsWith('--force') || a === '-f' || a.startsWith('+'))).toBe(false);
+    const bad = await m.push({ ...r.value, branch: 'main' });
+    expect(!bad.ok && bad.error.code).toBe('ISOLATION_FAILED');
+  }, 60_000);
+
   it('ISOLATION_FAILED when the worktree dir already exists', async () => {
     const { dir, sha } = repo();
     const wt = tmpDir('ng-wt-');
@@ -150,7 +178,7 @@ describe('VerificationPipeline (F54–F60) on a real worktree', () => {
       runsDir,
     });
     const execution = {
-      executionId: `x-${t.taskId}-1-verify`,
+      executionId: `x-${t.taskId}-1-repair`, // what the engine passes to verify()
       taskId: t.taskId,
       runId: RUN_ID,
       attempt: 1,
@@ -179,7 +207,10 @@ describe('VerificationPipeline (F54–F60) on a real worktree', () => {
     expect(baselineRun).toBeDefined();
     expect(baselineRun).not.toContain(dir);
     await expect(fs.access(baselineRun!.split('@')[1]!)).rejects.toThrow(); // throw-away checkout removed
-    expect(await store.readArtifact(RUN_ID, verificationArtifactPath(execution.executionId))).toMatchObject({
+    // stored under the verify id, which the engine puts in task.lastExecutionId
+    expect(
+      await store.readArtifact(RUN_ID, verificationArtifactPath(`x-${t.taskId}-1-verify`)),
+    ).toMatchObject({
       decision: 'accepted',
     });
     const types = await eventTypes(store);

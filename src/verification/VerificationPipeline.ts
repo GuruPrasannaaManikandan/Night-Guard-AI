@@ -4,6 +4,7 @@
  * guard and RecoveryService's reconcile_pr read it from there.
  */
 import path from 'node:path';
+import { executionIdOf } from '../contracts/ids.js';
 import type { EventBus } from '../contracts/events.js';
 import type { RepairPlan } from '../contracts/maintenance.js';
 import type { StateStore } from '../contracts/persistence.js';
@@ -91,7 +92,10 @@ export class VerificationPipeline {
     ws: Workspace,
     signal?: AbortSignal,
   ): Promise<VerificationResult> {
-    const { runId, taskId, executionId } = execution;
+    const { runId, taskId } = execution;
+    // `execution` is the RepairExecution (x-…-repair). The engine records the verify stage's id on the task
+    // (`task.lastExecutionId`), and that is where PrService and recovery look the result up.
+    const executionId = executionIdOf(taskId, execution.attempt, 'verify');
     const emit = (type: Parameters<PipelineDeps['bus']['emit']>[0]['type'], data: Record<string, unknown>) =>
       this.d.bus.emit({ runId, type, taskId, agentId: 'verifier', executionId, status: 'info', data });
 

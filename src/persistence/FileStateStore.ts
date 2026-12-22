@@ -51,6 +51,8 @@ export class FileStateStore implements StateStore {
   private readonly cache = new Map<RunId, RunState>();
   private readonly eventSeq = new Map<RunId, number>();
   private readonly checkpointSeq = new Map<RunId, number>();
+  /** Log files whose tail this process has already repaired (done once, before its first append). */
+  private readonly tailReady = new Set<string>();
 
   private bus: Pick<EventBus, 'emit'> | null = null;
 
@@ -125,12 +127,23 @@ export class FileStateStore implements StateStore {
     });
   }
 
+  /**
+   * Reads state.json from disk. Takes the run's lock: an unlocked read could put an older state back into the
+   * cache after a concurrent update (losing it), and on Windows it would block that update's rename.
+   * Read-only on disk, so it is safe on a run another process is executing.
+   */
   async load(runId: RunId): Promise<Result<RunState>> {
+    return this.mutex.run(runId, async () => {
+      const r = await this.loadLocked(runId);
+      return r.ok ? ok(structuredClone(r.value)) : r;
+    });
+  }
+
+  /** Caller holds the run's lock. */
+  private async loadLocked(runId: RunId): Promise<Result<RunState>> {
     const r = await this.readStateFile(this.statePath(runId), runId);
-    if (!r.ok) return r;
-    this.cache.set(runId, r.value);
-    await this.initCounters(runId);
-    return ok(structuredClone(r.value));
+    if (r.ok) this.cache.set(runId, r.value);
+    return r;
   }
 
   /** Parses and validates a state file (state.json or a checkpoint snapshot). Never resets silently. */
@@ -183,11 +196,13 @@ export class FileStateStore implements StateStore {
     return ok(raw as RunState);
   }
 
-  private async initCounters(runId: RunId): Promise<void> {
-    const events = await this.readEventsFile(runId);
-    this.eventSeq.set(runId, events.at(-1)?.seq ?? 0);
-    const seqs = await this.listCheckpointSeqs(runId);
-    this.checkpointSeq.set(runId, Math.max(0, ...seqs));
+  /** One append to a JSONL log; the first one in this process repairs a tail left by a crash. */
+  private async append(file: string, record: unknown): Promise<void> {
+    if (!this.tailReady.has(file)) {
+      await repairTail(file);
+      this.tailReady.add(file);
+    }
+    await appendJsonl(file, record);
   }
 
   private async readEventsFile(runId: RunId): Promise<ExecutionEvent[]> {
@@ -202,17 +217,21 @@ export class FileStateStore implements StateStore {
     }
     if (r.truncatedTail) {
       this.opts.warn?.(`STATE_CORRUPT: truncated final line discarded in ${file}`, { runId });
-      await repairTail(file);
     }
     return r.records;
   }
 
+  /** Caller holds the run's lock. */
   private async ensureLoaded(runId: RunId): Promise<RunState> {
     const cached = this.cache.get(runId);
     if (cached) return cached;
-    const r = await this.load(runId);
+    const r = await this.loadLocked(runId);
     if (!r.ok) throw new NightGuardFailure(r.error);
-    return this.cache.get(runId)!;
+    return r.value;
+  }
+
+  private async lastEventSeq(runId: RunId): Promise<number> {
+    return this.eventSeq.get(runId) ?? (await this.readEventsFile(runId)).at(-1)?.seq ?? 0;
   }
 
   /** Atomic and serialised per run: clone → mutate → validate → atomic write. A throw keeps nothing. */
@@ -245,8 +264,9 @@ export class FileStateStore implements StateStore {
   /** Assigns `seq` (monotonic per run; the input's seq is ignored) and returns the stored event. */
   async appendEvent(e: ExecutionEvent | EventInput): Promise<ExecutionEvent> {
     return this.mutex.run(`events:${e.runId}`, async () => {
-      if (!this.eventSeq.has(e.runId)) await this.ensureLoaded(e.runId);
-      const seq = (this.eventSeq.get(e.runId) ?? 0) + 1;
+      // Lock order is always events → run (nothing emits while holding the run's lock).
+      if (!this.cache.has(e.runId)) await this.mutex.run(e.runId, () => this.ensureLoaded(e.runId));
+      const seq = (await this.lastEventSeq(e.runId)) + 1;
       const given = e as Partial<ExecutionEvent>;
       const event = {
         ...e,
@@ -254,14 +274,14 @@ export class FileStateStore implements StateStore {
         ts: given.ts || new Date().toISOString(),
         seq,
       } as ExecutionEvent;
-      await appendJsonl(this.eventsPath(e.runId), event);
+      await this.append(this.eventsPath(e.runId), event);
       this.eventSeq.set(e.runId, seq);
       return event;
     });
   }
 
   async appendHistory(r: AttemptRecord): Promise<void> {
-    await this.mutex.run(`history:${r.runId}`, () => appendJsonl(this.historyPath(r.runId), r));
+    await this.mutex.run(`history:${r.runId}`, () => this.append(this.historyPath(r.runId), r));
   }
 
   async listHistory(q: { runId: RunId; taskId?: TaskId }): Promise<AttemptRecord[]> {
@@ -282,8 +302,8 @@ export class FileStateStore implements StateStore {
     const r = await this.mutex.run(runId, async (): Promise<Result<StoredCheckpoint>> => {
       try {
         const current = await this.ensureLoaded(runId);
-        if (!this.checkpointSeq.has(runId)) await this.initCounters(runId);
-        const seq = (this.checkpointSeq.get(runId) ?? 0) + 1;
+        const seq =
+          (this.checkpointSeq.get(runId) ?? Math.max(0, ...(await this.listCheckpointSeqs(runId)))) + 1;
         const state = structuredClone(current);
         state.lastCheckpointSeq = seq;
         state.updatedAt = new Date().toISOString();
@@ -304,7 +324,7 @@ export class FileStateStore implements StateStore {
           pendingTaskIds: tasks.filter((t) => !TERMINAL_TASK_STATES.includes(t.state)).map((t) => t.taskId),
           stateSha256: sha256(json),
           omegaRefs: (await this.opts.omegaRefs?.(runId)) ?? { durableRunIds: [], subagentSessionIds: [] },
-          lastEventSeq: this.eventSeq.get(runId) ?? 0,
+          lastEventSeq: await this.lastEventSeq(runId),
         };
         await atomicWrite(path.join(dir, `${seq}.json`), JSON.stringify(cp, null, 2));
         this.checkpointSeq.set(runId, seq);
@@ -465,5 +485,6 @@ export class FileStateStore implements StateStore {
     this.cache.delete(runId);
     this.eventSeq.delete(runId);
     this.checkpointSeq.delete(runId);
+    this.tailReady.clear();
   }
 }

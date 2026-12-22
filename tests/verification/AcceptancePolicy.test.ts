@@ -133,6 +133,28 @@ describe('AcceptancePolicy (F59, F60)', () => {
     expect(r.decision).toBe('rejected');
     expect(r.reasons).toEqual([reason]);
   });
+  it('all 2^6 combinations: accepted only with zero failures, one reason per failing check', () => {
+    const checks: [string, (e: VerificationEvidence) => void][] = [
+      ['build_failed', (e) => void (e.build.status = 'failed')],
+      ['tests_failed', (e) => void (e.tests.status = 'failed')],
+      [
+        'regression_detected',
+        (e) => {
+          e.regression.status = 'failed';
+          e.regression.newFailures = ['t1'];
+        },
+      ],
+      ['analysis_unavailable', (e) => void (e.analysis.status = 'unavailable')],
+      ['quality_gate_failed', (e) => void (e.qualityGate.status = 'failed')],
+      ['issue_not_resolved', (e) => void (e.issueResolution.resolved = 'no')],
+    ];
+    for (let mask = 0; mask < 64; mask++) {
+      const failing = checks.filter((_, i) => mask & (1 << i));
+      const r = decide(mut((e) => failing.forEach(([, f]) => f(e))));
+      expect(r.decision, `mask ${mask}`).toBe(mask === 0 ? 'accepted' : 'rejected');
+      expect([...r.reasons].sort(), `mask ${mask}`).toEqual(failing.map(([reason]) => reason).sort());
+    }
+  });
   it('rejects when evidence revision differs from worktree HEAD', () => {
     expect(decide(passingEvidence(), 'r2').reasons).toEqual(['revision_mismatch']);
   });

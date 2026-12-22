@@ -86,6 +86,15 @@ export class DefaultRecoveryService implements RecoveryService {
 
   // ------------------------------------------------------------------ plan
   async plan(runId: RunId): Promise<Result<RecoveryRecord>> {
+    try {
+      return await this.planRun(runId);
+    } catch (e) {
+      // e.g. a corrupt events.jsonl: recovery refuses instead of guessing
+      return fail(toNightGuardError(e, 'RECOVERY_UNSAFE', C, 'plan', { runId }));
+    }
+  }
+
+  private async planRun(runId: RunId): Promise<Result<RecoveryRecord>> {
     const pid = await this.ownerPid(runId);
     if (pid !== null && pid !== process.pid && isPidAlive(pid)) {
       return fail(

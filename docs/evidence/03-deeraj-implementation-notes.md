@@ -46,8 +46,8 @@ Nothing is marked `verified`: §20 needs the live Sonar run, a live PR and the p
 1. **Re-verify only after a crash.** The engine has no path to rerun just verification for a task left in
    `verifying`. Until it does, recovery falls back to `restart_stage` (reset the worktree and requeue) and logs
    `recovery.state_reconciled` with `fallback`. `RecoveryDeps.rerunVerification` is the hook to wire when ready.
-2. **Accepted but no PR after a crash.** `RecoveryDeps.publishAccepted` is the hook. Without it, recovery leaves
-   the task `accepted` with `lastError = PR_CREATE_FAILED`, so the report shows it.
+2. **Accepted but no PR after a crash: solved on my side.** `src/recovery/publishAccepted.ts` finishes commit, push
+   and PR. Wire it as `RecoveryDeps.publishAccepted: publishAccepted({ store, workspaces, prs })`.
 3. **VerificationResults are persisted as artifacts** (`verification/<executionId>/result.json`), not in
    `RunState`. PrService's guard and recovery read them from there. No contract change was needed.
 4. **Flaky test in your suite:** `tests/orchestration/engine.test.ts` expects `peakConcurrency` to be 2. It
@@ -83,3 +83,56 @@ Nothing is marked `verified`: §20 needs the live Sonar run, a live PR and the p
 | `RegressionVerifier.recordBaseline` | Wired. The pipeline records the baseline once per run in a throw-away detached checkout of `baseSha` (`WorkspaceManager.withCleanCheckout`). |
 | Sonar `pull_request` fallback | If the branch scan fails and a PR exists (`PipelineDeps.pullRequestFor`), it rescans with `sonar.pullrequest.key/branch/base`. |
 | CI | typecheck, lint, prettier, madge, 298 tests, build: all green locally. CI sets `autocrlf false`, so the Windows CRLF warnings do not apply there. |
+
+## 2026-12-22: tested against the real engine
+
+Merged `feature/prasannaa-omega-orchestration` at `46df38f` (no conflicts). `tests/crash/engine.crash.test.ts` runs
+the real `WorkflowEngine` / `runSession` in its own process with all my real modules and a real git repository
+and push. The process SIGKILLs itself, and a new process runs `RecoveryService.plan` and `WorkflowEngine.resume`.
+Stand-ins: SonarQube, Tirion (a script that edits the file) and GitHub (a file that survives the crash).
+
+| Killed when task B is | Action | Attempt after | Result |
+|---|---|---|---|
+| `assigned` | `restart_stage` | 1 (nothing had run) | accepted |
+| `running` | `restart_stage` | 2 | accepted |
+| `verifying` | `restart_stage` | 2 | accepted |
+| `accepted`, PR not created | `reconcile_pr` (publish) | 1 | PR created |
+| `accepted`, PR created but not saved | `reconcile_pr` (link) | 1 | same PR linked, no duplicate |
+
+Every case also checks: task A is not re-executed, there is exactly one PR, one pushed branch and one commit per
+task, `main` is unchanged, and event `seq` has no gap or repeat. A normal run does two cases; `NG_CRASH_ALL=1`
+does all five.
+
+Bugs this found, now fixed:
+
+1. The pipeline stored the result under the repair execution id, but the engine sets `task.lastExecutionId` to the
+   verify id. `PrService` would have refused every accepted task.
+2. `FileStateStore.load()` did not take the run's lock: an update could be lost, an event `seq` could repeat, and on
+   Windows the engine crashed with `EPERM` while replacing `state.json`.
+3. On Windows, any other process holding `state.json` open (such as `nightguard status`) failed the write. The
+   rename is now retried for about 2 s.
+4. A crash that lost only a log line's newline corrupted the log on the next append, and `history.jsonl` had no
+   tail repair. Reading a log no longer modifies it, so a second process cannot damage a live run.
+
+## Evidence per function
+
+Logs: `docs/evidence/F63/crash-50-iterations.log`, `docs/evidence/F67/engine-crash.log` (all five kill points) and
+`docs/evidence/03-deeraj-tests.log` (every test listed below, by name). All were run on Windows.
+
+| ID | What doc 03 §11 asks for | Status |
+|---|---|---|
+| F24, F25, F26 | unit tests | evidence complete |
+| F54, F55, F56 | tests on fixtures | evidence complete |
+| F57, F58 | unit **and live** SonarQube | unit done; **live run missing** (token) |
+| F59, F60 | table-driven, 2^6 combinations | evidence complete |
+| F61 | integration test on a temporary repository | evidence complete |
+| F62 | guard and dedupe tests **and a live PR** | tests done; **PR URL missing** (PR #4 adapter) |
+| F63 | 50 random SIGKILLs | evidence complete |
+| F64 | integration test including an unusable directory | evidence complete; the `chmod` variant runs on Linux only |
+| F65, F68 | the pull-the-plug procedure (§9) on the real system | automated equivalent passes; **recorded demo missing** |
+| F66, F69, F70, F71 | unit, restart and repeat-twice tests | evidence complete |
+| F67 | crash test at three stages | evidence complete (five points) |
+| F27–F30 | P2 | deferred |
+
+`scripts/pull-the-plug.sh` automates §9 for rehearsal, and `scripts/check-recovery.ts` checks criteria (a), (b) and
+(d). The checker is tested. **The shell script has not been run yet:** it needs the `nightguard` CLI.
