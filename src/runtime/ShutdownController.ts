@@ -6,7 +6,7 @@
  * `shutdown` and emits `session.stopped`) → onStopped(0). A second signal exits immediately with 130.
  */
 import { existsSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { RunId } from '../contracts/common.js';
 import type { EventBus } from '../contracts/events.js';
@@ -27,6 +27,11 @@ export async function writeStopFile(
   await mkdir(join(runsDir, runId), { recursive: true });
   await writeFile(path, JSON.stringify({ reason, at: new Date().toISOString() }));
   return path;
+}
+
+/** A resumed run reuses its runId: the STOP file that ended the earlier process must not stop it again. */
+export async function clearStopFile(runsDir: string, runId: RunId): Promise<void> {
+  await rm(stopFilePath(runsDir, runId), { force: true });
 }
 
 export class ShutdownController {

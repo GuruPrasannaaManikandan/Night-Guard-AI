@@ -130,3 +130,12 @@ export interface ReportRenderer {
   /** Writes report.md / report.json / report.html; `narrative` is the reporter agent's paragraph. */
   renderAll(report: MorningReport, narrative?: string): Promise<Result<string[]>>;
 }
+
+// ---- Orchestration's own port, wired by the composition root ----
+/**
+ * Reads back the VerificationResult persisted for a verify execution (proposal C21, needs Deeraj's
+ * confirmation). undefined ⇒ nothing usable is stored.
+ */
+export interface VerificationResultReader {
+  read(runId: RunId, executionId: string): Promise<VerificationResult | undefined>;
+}

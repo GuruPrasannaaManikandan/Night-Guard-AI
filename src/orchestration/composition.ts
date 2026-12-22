@@ -32,6 +32,7 @@ import type {
   RetryPolicy,
   TaskRegistry,
   TirionAdapter,
+  VerificationResultReader,
   WorkspaceManager,
 } from './ports.js';
 import { TaskDispatcher } from './TaskDispatcher.js';
@@ -43,6 +44,8 @@ export interface RunServices extends ToolServices {
   retry: RetryPolicy;
   registry: TaskRegistry;
   recovery?: RecoveryService;
+  /** Needed on resume to publish a task that was accepted before a crash (C21). */
+  verificationResults?: VerificationResultReader;
   workspaces: WorkspaceManager;
   prs: PrService;
   repair: RepairService;
@@ -110,6 +113,7 @@ export async function prepareRun(input: PrepareRunInput): Promise<Result<Prepare
     failures: new AgentFailureHandler({ runId, sm, retry: services.retry, bus }),
     registry: services.registry,
     ...(services.recovery ? { recovery: services.recovery } : {}),
+    ...(services.verificationResults ? { verificationResults: services.verificationResults } : {}),
     stages: {
       discover: new DiscoverStage(runtime, {
         maxRunDurationMs: limits.omegaMaxRunDurationMs,

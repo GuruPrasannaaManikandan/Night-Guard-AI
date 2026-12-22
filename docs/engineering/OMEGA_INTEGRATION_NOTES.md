@@ -54,6 +54,12 @@ The handle differs from doc 01 §4.1 on purpose. `OmegaRuntimeHandle` exposes `r
 | I19 | Lock files: the lock is hard-linked from `<lock>.<pid>.<rand>.tmp`; breaking a stale lock is guarded by the directory `<lock>.break`. Both live in `.nightguard/locks/`. | F75, proposal C19. |
 | I20 | A stage that ignores the abort signal past the 30 s shutdown grace has its task marked `interrupted` (`shutdown_grace_expired`). If that stage returns later, it can only emit `agent.failed`; the task does not advance. | F77. |
 | I21 | The intermittent F43 failure ("expected 3 to be <= 2") was in the test's metric (intervals that intersect one interval), not in the engine. The test now uses a sweep-line maximum and a clock-free in-flight counter. | Commit `0702ab6`. |
+| I22 | A run ends `completed` only when no work was lost. `finish()` marks every task still active as `interrupted` (retrying a failed write) and ends the session `failed` (`unfinished_tasks`, exit 1) if a task was lost: found active, `retry_pending` or `rejected` at an idle end, or `queued` without a reason (budget, unavailable agent). A requeue now counts as pending work until it is persisted. | Audit 2026-12-22: 5 of 12 runs on Deeraj's real store ended `completed` with unfinished tasks. |
+| I23 | `maxDurationMinutes` is measured from when the engine starts working, not from `session.startedAt`. | Proposal C20. |
+| I24 | An error in `RecoveryService.apply` ends the session `failed` with that error (`RECOVERY_UNSAFE`); `WorkflowEngine.resume` does not reject. | Same rule as `start()`. |
+| I25 | After recovery the engine publishes tasks that were accepted before the crash and have no PR, using the stored `VerificationResult` of the accepting execution only. Any other result, or a read error, is recorded on the task (`PR_CREATE_FAILED`) and in `pr.failed`. Does not work with Deeraj's modules until C21 is settled. | Proposal C21. |
+| I26 | `resumeSession` is the entry point for `nightguard resume`, with the same lock, heartbeat, shutdown and cleanup as `runSession`. Until the recovery plan succeeds, the engine side does not change the persisted run. | Proposal C22. |
+| I27 | On resume, queued dependents of a prerequisite that ended `failed` / `awaiting_human_review` during recovery are `skipped` (`DEPENDENCY_FAILED`). A discovery cycle still `running` is closed as `interrupted`, and the engine discovers again at once when the last cycle was cut short or none completed. | Audit of `a6c9e36`. |
 
 ## 4. Interfaces that affect other developers (please confirm)
 
@@ -63,7 +69,7 @@ The handle differs from doc 01 §4.1 on purpose. `OmegaRuntimeHandle` exposes `r
 | Deeraj | `StateStore.writeArtifact(runId, relPath, data)` (D15) | Used for `stage-outputs/<executionId>.json`, `heartbeat.json`, `pid.json`. |
 | Deeraj | Reading `heartbeat.json` | `StatusProvider` reads `<runsDir>/<runId>/heartbeat.json` directly through `fileHeartbeatReader`. A `StateStore.readArtifact` would be cleaner. **Proposal.** |
 | Deeraj | `TaskRegistry.upsert` emits `task.created` / `task.deduplicated` (matrix §8) | The engine does not emit them. |
-| Deeraj | `RecoveryService.apply(record)` reconciles interrupted tasks through the state machine (`recovery: true`) | `WorkflowEngine.resume` calls `apply`, then rebuilds the graph and continues the loop. |
+| Deeraj | `RecoveryService.apply(record)` reconciles interrupted tasks through the state machine (`recovery: true`) | `resumeSession` calls `plan`; `WorkflowEngine.resume` calls `apply`, then rebuilds the graph and continues the loop. Please also wire `verificationResults` (C21). |
 | Deeraj | `PrService.createForAcceptedTask` is called after commit and push (I4) | Please confirm PrService does not also push. |
 | Chetan | `PlanInput` (D13) and `RepairService.prepare/complete`, `TirionAdapter.buildArgs` | Used exactly as transcribed in `src/orchestration/ports.ts`. Supervisor timeout = `tirion.timeoutSec × 1000 + 60 s`. |
 | Agneay | `ReportBuilder.build(runId): Promise<Result<MorningReport>>` and `ReportRenderer.renderAll(report, narrative?)` | **Assumption.** Doc 04 gives no signatures. The reporter agent's tools call these. |
@@ -79,7 +85,7 @@ Every review-package decision D1–D18 that orchestration touches was implemente
 Status words: **Implemented** = the behaviour is in `src/`. **Tested** = automated tests of it pass
 (other owners' services are test doubles). **Verified** = the verification method named in
 INTEGRATION_MATRIX §13 is fully met. **Blocked** = what is left needs a teammate's module or credentials.
-Results are from `pnpm validate` on 2026-12-22 (Windows, Node 22.14): 292 passed, 3 skipped (two
+Results are from `pnpm validate` on 2026-12-22 (Windows, Node 22.14): 312 passed, 3 skipped (two
 credential-gated live tests, and the real-SIGTERM test, which cannot run on Windows). See §7.
 
 | ID | Implemented behaviour | Tests (file › case) | Result | Remaining limitation | Status |
@@ -91,17 +97,17 @@ credential-gated live tests, and the real-SIGTERM test, which cannot run on Wind
 | F43 | Dependent tasks wait; at most `maxConcurrentTasks` at once; `TaskGraph.assertReady` guarded assertion fails the run closed if a blocked task is ever offered | `engine.test.ts` › F43 ×3, 8-task stress, guarded assertion, `maxSimultaneous`; `taskGraph.test.ts` › assertReady | pass, 5/5 repeated; a `<=` mutation fails both limit tests | — | **Verified** |
 | F44 | `initialising→idle→running→idle`, `running→failed`; stale records reported `stale` by `StatusProvider` (never persisted) | `agentStatus.test.ts` ×5; `runtime.test.ts` › F76 | pass | Display in `nightguard status` is Agneay's CLI | **Verified** (unit, as specified); CLI display blocked (Agneay) |
 | F45 | Chain, independent, failed predecessor (`skipped`, `DEPENDENCY_FAILED`), cycle (`TASK_DEPENDENCY_CYCLE`), same-file edges | `taskGraph.test.ts` ×8; `engine.test.ts` › F45 | pass | — | **Verified** |
-| F46 | Retry to the limit then `failed`; other tasks' attempts untouched; thrown stages, crashes between stages, loop crashes, discovery and reporter crashes all end in a non-active state | `engine.test.ts` › F45/F46, F46 regression ×5, exceptions ×3; `endToEnd.int.test.ts` › Tirion exit 1 | pass | The "missing from report" check needs Agneay's report; the real RetryPolicy is Deeraj's | Tested; report **blocked (Agneay)**, RetryPolicy **blocked (Deeraj)** |
+| F46 | Retry to the limit then `failed`; other tasks' attempts untouched; thrown stages, crashes between stages, loop crashes, discovery and reporter crashes all end in a non-active state | `engine.test.ts` › F45/F46, F46 regression ×5, exceptions ×3, lost work ⇒ failed ×2; `endToEnd.int.test.ts` › Tirion exit 1 | pass | The "missing from report" check needs Agneay's report; the real RetryPolicy is Deeraj's | Tested; report **blocked (Agneay)**, RetryPolicy **blocked (Deeraj)** |
 | F72 | Unattended loop with rediscovery and limits; nothing reads stdin; a durable run that asks for input fails without retry | `runSession.int.test.ts` › detached run with stdin closed; `omegaRuntime.test.ts` › parked run; `engine.test.ts` › F72/F78 | pass | Live 30-min rehearsal and 6-hour run; Tirion `fail-on-ask` is Chetan's | Tested; live **blocked (credentials, Chetan)** |
 | F73 | `--start-at` only; `session.scheduled`; ≤ 60 s chunks; invalid or past ⇒ `CONFIG_INVALID`; cron ⇒ not implemented (exit 2); a stop during the wait ends `stopped` before Omega init | `scheduler.fakeclock.test.ts` ×3 (120 s ± 5 s, clock jump); `runtime.test.ts` › F73 ×3; `runSession.test.ts` › scheduled, stop during wait | pass | — | **Verified** |
 | F74 | Detached child, `pid.json`, waits ≤ 30 s for `session.started`, child failure reported | `detach.int.test.ts` ×3; `runSession.int.test.ts` › detach + status from a second process, child that cannot start | pass | Manual check (close the terminal, `nightguard status` in a new shell) needs Agneay's CLI | Tested; manual step **blocked (Agneay CLI)** |
 | F75 | runId per §6.1; one run per repository; lock created atomically (temp file + hard link), stale lock broken under an exclusive guard, ownership checked on create and release; `RUN_NOT_FOUND`; `RUN_LOCKED` ⇒ exit 6 | `lock.int.test.ts` › 8 real processes (free and stale lock), edge cases ×3; `runtime.test.ts` › F75 ×4; `runSession.test.ts` › RUN_LOCKED | pass; the old code fails the stale-lock race 3/3 | Listing runs uses Deeraj's `listRuns` (a fake here) | **Verified** (lock); listing with the real store blocked (Deeraj) |
 | F76 | Heartbeat every 15 s (`heartbeat.json`), started with the run and always stopped; status counts from `state.json`; > 60 s ⇒ `stale: true` | `runSession.int.test.ts` › counts equal `state.json` from a second process, killed run ⇒ stale; `runSession.test.ts` › heartbeat stops; `runtime.test.ts` › F76 ×2 | pass | `state.json` is written by the test-only `FileMirrorStore`, not Deeraj's FileStateStore | Tested; real store **blocked (Deeraj)** |
-| F77 | SIGINT/SIGTERM/STOP file ⇒ stop launching, cancel Tirion, active tasks `interrupted` (also when a stage ignores the abort past the grace), flush, checkpoint, `session.stopped`, exit 0; second signal ⇒ 130; `resume` continues every recovered task | `runSession.int.test.ts` › STOP file from another process, real SIGTERM (Linux CI), killed run; `runSession.test.ts` › SIGTERM ×2; `engine.test.ts` › stop, grace, Gemini #1; `endToEnd.int.test.ts` › stop mid-repair | pass on Windows; the real-SIGTERM case runs only on Linux CI | `resume` with Deeraj's real RecoveryService; `rerun_verification` needs proposal C12; `flush` is Deeraj's | Tested; recovery **blocked (Deeraj)** |
+| F77 | SIGINT/SIGTERM/STOP file ⇒ stop launching, cancel Tirion, active tasks `interrupted` (also when a stage ignores the abort past the grace), flush, checkpoint, `session.stopped`, exit 0; second signal ⇒ 130; `resumeSession` continues every recovered task and publishes accepted ones without a PR | `runSession.int.test.ts` › STOP file from another process, real SIGTERM (Linux CI), killed run; `runSession.test.ts` › SIGTERM ×2, resumeSession ×4; `engine.test.ts` › resume after the window, apply throws, publish after a crash ×4, dependents and discovery after a crash ×7; `engine.test.ts` › stop, grace, Gemini #1; `endToEnd.int.test.ts` › stop mid-repair | pass on Windows; the real-SIGTERM case runs only on Linux CI | `resume` with Deeraj's real RecoveryService; `rerun_verification` needs proposal C12; `flush` is Deeraj's | Tested; recovery **blocked (Deeraj)** |
 | F78 | Hard caps; `maxTasksPerRun`, `maxDurationMinutes`, `maxConcurrentTasks`, `maxAttempts`; Tirion supervisor timeout; per-call Omega deadline (`omega.maxRunDurationMs`) on every durable run, with `limit.exceeded`; cancel is not a timeout | `runtime.test.ts` › F78; `engine.test.ts` › F72/F78; `endToEnd.int.test.ts` › supervisor timeout; `omegaRuntime.test.ts` › deadline, cancel | pass | `commandTimeoutSec` is enforced by Deeraj's CommandRunner (passed through, not run here); live Tirion timeout | Tested; live **blocked** |
 
-**Counts:** Implemented 15/15. Tested 15/15. Verified 5/15 (F43, F44, F45, F73, F75) = 33 %. Every other
-row is held back only by the blocked item in its last column, not by missing orchestration code.
+**Counts:** Implemented 15/15. Tested 15/15. Verified 5/15 (F43, F44, F45, F73, F75) = 33 %. The other
+rows are held back by the item in their last column and by the open points in §8, some of which are orchestration code.
 
 Test fakes for other owners' services live only under `tests/fakes/` and never ship. No production adapter for persistence, retry policy or task registry exists in `src/`.
 
@@ -123,5 +129,25 @@ NG_IT_OMEGA=1 OMEGA_MODEL=<vendor:model> <PROVIDER_KEY>=… pnpm test:live
 
 - Live runs: they need a model key, Node ≥ 22.18, and teammates' real modules (IC-2).
 - `docs/evidence/omega-trace/<runId>/events.jsonl` (deliverable 7) comes from the first live slice.
-- The CLI wiring (`nightguard run/status/stop/doctor`) is Agneay's. `nightguard run` calls `runSession`; `status` uses `StatusProvider`; `stop` uses `writeStopFile`; `doctor` uses `OmegaRuntimeFactory.probe`.
-- Resume across processes needs Deeraj's RecoveryService and FileStateStore. `WorkflowEngine.resume` is tested with a fake.
+- The CLI wiring (`nightguard run/status/stop/doctor`) is Agneay's. `nightguard run` calls `runSession`; `resume` calls `resumeSession`; `status` uses `StatusProvider`; `stop` uses `writeStopFile`; `doctor` uses `OmegaRuntimeFactory.probe`.
+- **Publishing does not work with Deeraj's real modules yet** (proposal C21). The verification result is stored
+  under the repair's execution id and looked up under the verify id, so every accepted task ends without a PR,
+  in a normal run and after a crash. An earlier version of this section said that resume on the real modules had
+  produced one PR per task. **That was wrong:** the probe behind it wrote the result under the id the engine
+  expected, which hid the mismatch.
+- CI and `pnpm validate` use fakes for Deeraj's modules, so they cannot show this. On 2026-12-22 this branch was
+  merged locally with `feat/deeraj-on-orchestration` (`4adde35`) and tested with the real FileStateStore,
+  TaskRegistry, RetryPolicy, RecoveryService, VerificationPipeline, WorkspaceManager and PrService, real git
+  worktrees and a child process that is really killed (local branch `local/pr2-deeraj-integration`).
+  SonarQube, the issue check, planner, Tirion and the GitHub API were stand-ins. Results: a kill during
+  discovery, repair or verification is recovered; dependents of a failed task are skipped; a failing `apply()`
+  ends `failed` with exit 5. Publishing passes only with the change held for C21.
+- `FileStateStore.load()` can race with a write on Windows (EPERM). When that loses work, the run now ends
+  `failed`. The race itself is in Deeraj's module and still open.
+- A worktree edited after acceptance is still committed: nothing compares it with the verified revision before
+  the PR is created. The check needs `WorkspaceManager.worktreeRevision` in the port (Deeraj).
+- A process killed during a repair leaves its worktree dirty and not recorded on the task, so the next attempt
+  starts from the leftovers. Verification rejects out-of-scope files, but that uses up an attempt.
+- `resume` in detached mode: `spawnDetached` treats an earlier `session.started` event as a successful start, so
+  the CLI must run `resume` in the foreground until C24 is decided. What a run reports when a PR could not be
+  created is also open (C23).
