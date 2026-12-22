@@ -1,9 +1,4 @@
-import type {
-  BranchInfo,
-  RepositoryHealth,
-  RepositoryHealthItem,
-  ScanResult,
-} from '../contracts/index.js';
+import type { BranchInfo, RepositoryHealth, RepositoryHealthItem, ScanResult } from '../contracts/index.js';
 
 export interface SonarHealthInput {
   total: number;

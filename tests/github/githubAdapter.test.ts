@@ -45,9 +45,27 @@ function createFakeOctokit(overrides?: Partial<OctokitLike['rest']>): OctokitLik
         listForRef: vi.fn().mockResolvedValue({
           data: {
             check_runs: [
-              { id: 1, name: 'build', status: 'completed', conclusion: 'success', details_url: 'https://example/1' },
-              { id: 2, name: 'test', status: 'completed', conclusion: 'failure', details_url: 'https://example/2' },
-              { id: 3, name: 'lint', status: 'in_progress', conclusion: null, details_url: 'https://example/3' },
+              {
+                id: 1,
+                name: 'build',
+                status: 'completed',
+                conclusion: 'success',
+                details_url: 'https://example/1',
+              },
+              {
+                id: 2,
+                name: 'test',
+                status: 'completed',
+                conclusion: 'failure',
+                details_url: 'https://example/2',
+              },
+              {
+                id: 3,
+                name: 'lint',
+                status: 'in_progress',
+                conclusion: null,
+                details_url: 'https://example/3',
+              },
             ],
           },
         }),
@@ -110,7 +128,11 @@ describe('F02 & F16-F18 — GitHubAdapter', () => {
       { err: { status: 401, message: `Bad credentials ${fakeToken}` }, expected: 'GITHUB_AUTH_FAILED' },
       { err: { status: 403, message: 'Forbidden', response: { headers: {} } }, expected: 'GITHUB_FORBIDDEN' },
       {
-        err: { status: 403, message: 'API rate limit', response: { headers: { 'x-ratelimit-remaining': '0' } } },
+        err: {
+          status: 403,
+          message: 'API rate limit',
+          response: { headers: { 'x-ratelimit-remaining': '0' } },
+        },
         expected: 'GITHUB_RATE_LIMITED',
       },
       { err: { status: 404, message: 'Not Found' }, expected: 'GITHUB_NOT_FOUND' },
@@ -147,7 +169,7 @@ describe('F02 & F16-F18 — GitHubAdapter', () => {
     expect(res.ok).toBe(false);
     if (!res.ok) {
       expect(res.error.code).toBe('GITHUB_FORBIDDEN');
-      expect(res.error.category).toBe('safety');
+      expect(res.error.category).toBe('permission'); // the category comes from the shared catalogue
     }
     expect(octokit.rest.pulls.update).not.toHaveBeenCalled();
   });

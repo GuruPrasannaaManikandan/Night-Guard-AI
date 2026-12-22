@@ -3,6 +3,7 @@
  * D2 (recommended, pending confirmation): EventType is declared here as the §8 names plus
  * task.started, task.finished, recovery.state_reconciled, agent.message_rejected,
  * discovery.started, discovery.completed. D1: taskId may be a DiscoveryTaskId.
+ * C26: pr.opened / pr.updated / pr.closed, changes to other people's pull requests seen by PrMonitor (F16).
  */
 import type { AgentId, ISODateTime, NightGuardError, RunId, WorkItemId } from './common.js';
 
@@ -60,6 +61,10 @@ export const EVENT_TYPES = [
   'agent.message_rejected',
   'discovery.started',
   'discovery.completed',
+  // C26 additions
+  'pr.opened',
+  'pr.updated',
+  'pr.closed',
 ] as const;
 
 export type EventType = (typeof EVENT_TYPES)[number];

@@ -1,17 +1,15 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  err,
-  makeError,
-  ok,
-  RunStateSchema,
   STATE_SCHEMA_VERSION,
   type AgentId,
   type AgentState,
   type AttemptRecord,
   type DataStatus,
   type EventBus,
+  executionIdOf,
   type ExecutionEvent,
+  type FlakyTestVerdict,
   type MorningReport,
   type Outcome,
   type PrSummary,
@@ -25,9 +23,20 @@ import {
   type TaskState,
   type VerificationResult,
 } from '../contracts/index.js';
+import { fail, makeError, ok } from '../core/errors.js';
 import { reportError } from '../logging/Logger.js';
 import { defaultRedactor, type Redactor } from '../logging/Redactor.js';
+import { RunStateSchema } from '../persistence/schemas.js';
+import { verificationArtifactPath } from '../verification/artifacts.js';
 import { computeTaskSummary } from './TaskSummary.js';
+
+/** Files other parts of a run leave in its directory for the report. */
+export const REPORT_INPUTS = {
+  prSummaries: 'pr-summaries.json',
+  dependencies: 'dependencies.json',
+  flakyTests: 'flaky-tests.json',
+  narrative: 'narrative.json',
+} as const;
 
 export interface ReportBuilderOptions {
   runsDir: string;
@@ -116,58 +125,45 @@ function readJsonlFile<T>(filePath: string): { present: boolean; records: T[]; p
   return { present: true, records, parseErrors };
 }
 
-function loadVerificationResults(runDir: string): Map<TaskId, VerificationResult> {
+/** The latest result of each task, from where VerificationPipeline stores it (matrix §6.2). */
+function loadVerificationResults(runDir: string, tasks: Task[]): Map<TaskId, VerificationResult> {
   const byTask = new Map<TaskId, VerificationResult>();
-  const candidateDirs = [join(runDir, 'stage-outputs'), join(runDir, 'verification')];
-
-  for (const dir of candidateDirs) {
-    if (!existsSync(dir)) continue;
-    let entries: string[];
-    try {
-      entries = readdirSync(dir);
-    } catch {
-      continue;
-    }
-
-    for (const entry of entries) {
-      if (!entry.endsWith('.json')) continue;
-      const fullPath = join(dir, entry);
-      try {
-        const parsed = JSON.parse(readFileSync(fullPath, 'utf8')) as Partial<VerificationResult>;
-        if (parsed && parsed.taskId && parsed.evidence && parsed.decision) {
-          byTask.set(parsed.taskId, parsed as VerificationResult);
-        }
-      } catch (e) {
-        reportError(e, undefined, { component: 'reporting/ReportBuilder', operation: 'loadVerificationResults', details: { fullPath } });
-      }
+  for (const { taskId, attempt } of tasks) {
+    for (let n = attempt; n >= 1 && !byTask.has(taskId); n--) {
+      const file = join(runDir, verificationArtifactPath(executionIdOf(taskId, n, 'verify')));
+      const result = readJson<Partial<VerificationResult>>(file);
+      if (result?.taskId === taskId && result.evidence && result.decision)
+        byTask.set(taskId, result as VerificationResult);
     }
   }
-
   return byTask;
+}
+
+/** A JSON file of the run directory; undefined when it is absent. An unreadable one is reported. */
+function readJson<T>(file: string): T | undefined {
+  if (!existsSync(file)) return undefined;
+  try {
+    return JSON.parse(readFileSync(file, 'utf8')) as T;
+  } catch (e) {
+    reportError(e, undefined, {
+      component: 'reporting/ReportBuilder',
+      operation: 'readJson',
+      details: { file },
+    });
+    return undefined;
+  }
 }
 
 function loadRecoveryRecords(runDir: string, state: RunState, events: ExecutionEvent[]): RecoveryRecord[] {
   const records: RecoveryRecord[] = [];
-  const recoveriesDir = join(runDir, 'recoveries');
-
-  if (existsSync(recoveriesDir)) {
-    try {
-      const files = readdirSync(recoveriesDir)
-        .filter((f) => f.endsWith('.json'))
-        .sort();
-      for (const file of files) {
-        try {
-          const rec = JSON.parse(readFileSync(join(recoveriesDir, file), 'utf8')) as RecoveryRecord;
-          if (rec && rec.runId && rec.outcome) {
-            records.push(rec);
-          }
-        } catch (e) {
-          reportError(e, undefined, { component: 'reporting/ReportBuilder', operation: 'loadRecoveryRecords', details: { file } });
-        }
-      }
-    } catch (e) {
-      reportError(e, undefined, { component: 'reporting/ReportBuilder', operation: 'loadRecoveryRecords', details: { recoveriesDir } });
-    }
+  // RecoveryService stores one record per recovery; `last-applied.json` is a copy of the latest.
+  const dir = join(runDir, 'recovery');
+  const files = existsSync(dir)
+    ? readdirSync(dir).filter((f) => f.endsWith('.json') && f !== 'last-applied.json')
+    : [];
+  for (const file of files.sort()) {
+    const record = readJson<RecoveryRecord>(join(dir, file));
+    if (record?.runId && record.outcome) records.push(record);
   }
 
   // Also check recovery.completed / recovery.failed events if no standalone files were written
@@ -210,20 +206,6 @@ function loadRecoveryRecords(runDir: string, state: RunState, events: ExecutionE
   return records;
 }
 
-function loadPrSummaries(runDir: string): PrSummary[] | undefined {
-  const summariesPath = join(runDir, 'pr-summaries.json');
-  if (!existsSync(summariesPath)) return undefined;
-  try {
-    const parsed = JSON.parse(readFileSync(summariesPath, 'utf8'));
-    if (Array.isArray(parsed)) {
-      return parsed as PrSummary[];
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-
 export class ReportBuilder {
   private readonly runsDir: string;
   private readonly productVersion: string;
@@ -244,17 +226,14 @@ export class ReportBuilder {
     const statePath = join(runDir, 'state.json');
 
     if (!existsSync(runDir) || !existsSync(statePath)) {
-      return err(
-        makeError({
-          code: 'RUN_NOT_FOUND',
-          category: 'not_found',
-          message: `Run "${runId}" not found (missing ${statePath}).`,
-          component: 'reporting/ReportBuilder',
-          operation: 'build',
-          retryable: false,
-          runId,
-          details: { runDir, statePath },
-        }),
+      return fail(
+        makeError(
+          'RUN_NOT_FOUND',
+          `Run "${runId}" not found (missing ${statePath}).`,
+          'reporting/ReportBuilder',
+          'build',
+          { runId, details: { runDir, statePath } },
+        ),
       );
     }
 
@@ -262,17 +241,14 @@ export class ReportBuilder {
     try {
       rawState = JSON.parse(readFileSync(statePath, 'utf8'));
     } catch (e) {
-      return err(
-        makeError({
-          code: 'STATE_CORRUPT',
-          category: 'state',
-          message: `Run state file is corrupt JSON (${statePath}): ${e instanceof Error ? e.message : String(e)}`,
-          component: 'reporting/ReportBuilder',
-          operation: 'build',
-          retryable: false,
-          runId,
-          details: { statePath },
-        }),
+      return fail(
+        makeError(
+          'STATE_CORRUPT',
+          `Run state file is corrupt JSON (${statePath}): ${e instanceof Error ? e.message : String(e)}`,
+          'reporting/ReportBuilder',
+          'build',
+          { runId, details: { statePath } },
+        ),
       );
     }
 
@@ -282,42 +258,43 @@ export class ReportBuilder {
       'schemaVersion' in rawState &&
       (rawState as { schemaVersion: unknown }).schemaVersion !== STATE_SCHEMA_VERSION
     ) {
-      return err(
-        makeError({
-          code: 'STATE_INCOMPATIBLE',
-          category: 'state',
-          message: `Run state schemaVersion ${(rawState as { schemaVersion: unknown }).schemaVersion} is incompatible with supported version ${STATE_SCHEMA_VERSION} (${statePath}).`,
-          component: 'reporting/ReportBuilder',
-          operation: 'build',
-          retryable: false,
-          runId,
-          details: { statePath },
-        }),
+      return fail(
+        makeError(
+          'STATE_INCOMPATIBLE',
+          `Run state schemaVersion ${(rawState as { schemaVersion: unknown }).schemaVersion} is incompatible with supported version ${STATE_SCHEMA_VERSION} (${statePath}).`,
+          'reporting/ReportBuilder',
+          'build',
+          { runId, details: { statePath } },
+        ),
       );
     }
 
     const parsedState = RunStateSchema.safeParse(rawState);
     if (!parsedState.success) {
-      return err(
-        makeError({
-          code: 'STATE_CORRUPT',
-          category: 'state',
-          message: `Run state failed validation (${statePath}): ${parsedState.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
-          component: 'reporting/ReportBuilder',
-          operation: 'build',
-          retryable: false,
-          runId,
-          details: { statePath },
-        }),
+      return fail(
+        makeError(
+          'STATE_CORRUPT',
+          `Run state failed validation (${statePath}): ${parsedState.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
+          'reporting/ReportBuilder',
+          'build',
+          { runId, details: { statePath } },
+        ),
       );
     }
 
     const state = parsedState.data as unknown as RunState;
     const historyFile = readJsonlFile<AttemptRecord>(join(runDir, 'history.jsonl'));
     const eventsFile = readJsonlFile<ExecutionEvent>(join(runDir, 'events.jsonl'));
-    const verificationByTask = loadVerificationResults(runDir);
+    const verificationByTask = loadVerificationResults(runDir, Object.values(state.tasks));
     const recoveries = loadRecoveryRecords(runDir, state, eventsFile.records);
-    const prSummaries = loadPrSummaries(runDir);
+    const prSummaries = readJson<PrSummary[]>(join(runDir, REPORT_INPUTS.prSummaries));
+    const dependencies = readJson<{ sections: Record<string, DataStatus> }>(
+      join(runDir, REPORT_INPUTS.dependencies),
+    );
+    const flakyTests = readJson<FlakyTestVerdict[]>(join(runDir, REPORT_INPUTS.flakyTests));
+    const narrative = readJson<MorningReport['narrative']>(join(runDir, REPORT_INPUTS.narrative));
+    // The engine writes a record per stage; an attempt is one repair.
+    const repairs = historyFile.records.filter((h) => h.stage === 'repair');
 
     const taskSummary = computeTaskSummary(state);
     const taskList = Object.values(state.tasks);
@@ -349,7 +326,7 @@ export class ReportBuilder {
         issueId: task.issueId,
         title: this.redactor.redact(task.title),
         state: task.state,
-        attempts: taskAttempts.length > 0 ? taskAttempts.length : task.attempt,
+        attempts: taskAttempts.filter((h) => h.stage === 'repair').length || task.attempt,
         outcome,
         reason: this.redactor.redact(reason),
         changedFiles: Array.from(changedFilesSet).sort(),
@@ -394,6 +371,16 @@ export class ReportBuilder {
       }
     }
 
+    for (const w of state.workflows) {
+      if (w.state !== 'failed' || w.kind === 'tech_debt') continue; // the engine's failures are events
+      outcomes.push({
+        ref: w.workflowId,
+        kind: 'operation',
+        outcome: 'failed',
+        reason: this.redactor.redact(w.error?.message ?? `workflow ${w.kind} failed`),
+      });
+    }
+
     // Build human actions
     const humanActions: MorningReport['humanActions'] = [];
     for (const task of taskList) {
@@ -428,7 +415,10 @@ export class ReportBuilder {
 
     for (const ev of eventsFile.records) {
       if (!ev.agentId) continue;
-      if (ev.taskId && (ev.type === 'task.assigned' || ev.type === 'agent.status_changed' || ev.type === 'task.handoff')) {
+      if (
+        ev.taskId &&
+        (ev.type === 'task.assigned' || ev.type === 'agent.status_changed' || ev.type === 'task.handoff')
+      ) {
         agentTaskSets.get(ev.agentId)?.add(ev.taskId);
       }
       if (ev.type === 'agent.failed') {
@@ -500,6 +490,9 @@ export class ReportBuilder {
       qualityGate: qualityGateSectionStatus,
       pr_monitoring: prSummaries ? 'available' : 'not_configured',
       pr_repairs: 'not_attempted', // F20-F22 deferred (P2)
+      ...(dependencies?.sections ?? { dependencies: 'not_configured' }),
+      flaky_tests: flakyTests ? 'available' : 'not_configured',
+      flaky_test_repairs: 'not_attempted', // F27-F30 deferred (P2)
     };
 
     const report: MorningReport = {
@@ -526,7 +519,9 @@ export class ReportBuilder {
       summary: {
         issuesDiscovered: sonarDiscovered,
         issuesPrioritised: Math.max(Object.keys(state.plans).length, taskList.length),
-        repairAttempts: historyFile.present ? historyFile.records.length : taskList.reduce((acc, t) => acc + t.attempt, 0),
+        repairAttempts: historyFile.present
+          ? repairs.length
+          : taskList.reduce((acc, t) => acc + t.attempt, 0),
         accepted: taskSummary.byState.accepted,
         rejected: taskSummary.byState.rejected,
         failed: taskSummary.byState.failed,
@@ -545,6 +540,9 @@ export class ReportBuilder {
       outcomes,
       humanActions,
       ...(prSummaries ? { prSummaries } : {}),
+      ...(dependencies ? { dependencies } : {}),
+      ...(flakyTests ? { flakyTests } : {}),
+      ...(narrative ? { narrative } : {}),
       sections,
     };
 

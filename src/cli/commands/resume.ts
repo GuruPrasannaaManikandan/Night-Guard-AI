@@ -1,250 +1,155 @@
-import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+/**
+ * `nightguard resume` (F93): `resumeSession` takes the lock, plans, applies the plan and continues the run.
+ * `--dry-run` plans on a copy of the run directory, so the run itself is not touched.
+ */
+import { cp, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { RecoveryRecord } from '../../contracts/persistence.js';
+import { resumeSession, spawnDetached } from '../../orchestration/index.js';
+import { FileStateStore } from '../../persistence/FileStateStore.js';
+import { composeRun, openTarget } from '../compose.js';
+import type { CliDeps, CliIo } from '../deps.js';
+import { EXIT_CONFIG_OR_PREREQ, EXIT_FAILED, EXIT_OK, EXIT_USAGE, type ExitCode } from '../exitCodes.js';
 import {
-  err,
-  makeError,
-  ok,
-  type Checkpoint,
-  type RecoveryRecord,
-  type Result,
-  type RunState,
-  type TaskId,
-} from '../../contracts/index.js';
-import { defaultCliIo, type CliDeps } from '../deps.js';
-import {
-  EXIT_FAILED,
-  EXIT_NOT_FOUND,
-  EXIT_OK,
-  EXIT_RUN_LOCKED,
-  EXIT_STATE_CORRUPT,
-  EXIT_USAGE,
-  type ExitCode,
-} from '../exitCodes.js';
-import { loadValidatedRunState, resolveRunsDir } from '../runLocator.js';
+  commandEnv,
+  loadConfig,
+  loadRun,
+  reportFailure,
+  reportOutcome,
+  runsDirOf,
+  type GlobalOptions,
+} from '../shared.js';
+import { runDoctorChecks } from './doctor.js';
+import { prerequisites } from './run.js';
 
-export interface ResumeCommandOptions {
+export interface ResumeCommandOptions extends GlobalOptions {
   runId?: string;
   dryRun?: boolean;
   detach?: boolean;
-  json?: boolean;
-  runsDir?: string;
-  configPath?: string;
+  internalChild?: boolean;
 }
 
-export function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    return code === 'EPERM';
-  }
+function printPlan(io: CliIo, r: RecoveryRecord): void {
+  io.stdout(
+    [
+      `Recovery plan for ${r.runId} (from checkpoint #${r.fromCheckpointSeq}):`,
+      `  Outcome: ${r.outcome}`,
+      `  Finished before, kept: ${r.completed.length}`,
+      `  To resume: ${r.toResume.length}`,
+      ...r.toResume.map((t) => `    - ${t.taskId} (${t.action})`),
+      ...(r.needsHuman.length ? [`  Needs human review: ${r.needsHuman.length}`] : []),
+      ...r.needsHuman.map((t) => `    - ${t.taskId}: ${t.reason}`),
+    ].join('\n'),
+  );
 }
 
-export function checkActiveLock(cwd: string, repositoryId: string): { locked: boolean; pid?: number; runId?: string } {
-  const lockPath = resolve(cwd, '.nightguard', 'locks', `${repositoryId}.lock`);
-  if (!existsSync(lockPath)) return { locked: false };
-  try {
-    const data = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: number; runId?: string };
-    if (typeof data.pid === 'number' && isProcessAlive(data.pid)) {
-      return { locked: true, pid: data.pid, runId: data.runId };
-    }
-  } catch {
-    return { locked: false };
-  }
-  return { locked: false };
-}
-
-function buildFallbackRecoveryPlan(runsDir: string, state: RunState): Result<RecoveryRecord> {
-  const runId = state.session.runId;
-  const runDir = join(runsDir, runId);
-  const checkpointsDir = join(runDir, 'checkpoints');
-
-  let fromCheckpointSeq = state.lastCheckpointSeq;
-  if (existsSync(checkpointsDir)) {
-    const ckFiles = readdirSync(checkpointsDir)
-      .filter((f) => /^\d+\.json$/.test(f))
-      .sort((a, b) => Number.parseInt(b, 10) - Number.parseInt(a, 10));
-    const latestFile = ckFiles[0];
-    if (latestFile) {
-      try {
-        const ck = JSON.parse(readFileSync(join(checkpointsDir, latestFile), 'utf8')) as Checkpoint;
-        fromCheckpointSeq = ck.seq;
-        const snapshotPath = join(checkpointsDir, `${ck.seq}.state.json`);
-        if (existsSync(snapshotPath) && ck.stateSha256) {
-          const digest = createHash('sha256').update(readFileSync(snapshotPath)).digest('hex');
-          if (digest !== ck.stateSha256) {
-            return err(
-              makeError({
-                code: 'RECOVERY_UNSAFE',
-                category: 'state',
-                message: `Checkpoint #${ck.seq} state snapshot hash mismatch (expected ${ck.stateSha256}, actual ${digest}). Refusing unsafe recovery.`,
-                component: 'cli/resume',
-                operation: 'plan',
-                retryable: false,
-                runId,
-              }),
-            );
-          }
-        }
-      } catch (e) {
-        return err(
-          makeError({
-            code: 'RECOVERY_UNSAFE',
-            category: 'state',
-            message: `Corrupt checkpoint file ${latestFile}: ${e instanceof Error ? e.message : String(e)}`,
-            component: 'cli/resume',
-            operation: 'plan',
-            retryable: false,
-            runId,
-          }),
-        );
-      }
-    }
-  }
-
-  const completed: TaskId[] = [];
-  const toResume: RecoveryRecord['toResume'] = [];
-  const needsHuman: RecoveryRecord['needsHuman'] = [];
-
-  for (const task of Object.values(state.tasks)) {
-    switch (task.state) {
-      case 'accepted':
-      case 'failed':
-      case 'skipped':
-      case 'cancelled':
-      case 'awaiting_human_review':
-        completed.push(task.taskId);
-        break;
-      case 'assigned':
-      case 'running':
-      case 'interrupted':
-      case 'retry_pending':
-      case 'queued':
-        toResume.push({ taskId: task.taskId, action: 'restart_stage' });
-        break;
-      case 'verifying':
-        toResume.push({ taskId: task.taskId, action: 'rerun_verification' });
-        break;
-      case 'rejected':
-        if (task.attempt < task.maxAttempts) {
-          toResume.push({ taskId: task.taskId, action: 'restart_stage' });
-        } else {
-          needsHuman.push({
-            taskId: task.taskId,
-            reason: task.stateReason ?? 'Task rejected with no attempts remaining',
-          });
-        }
-        break;
-    }
-  }
-
-  return ok({
-    runId,
-    recoveredAt: new Date().toISOString(),
-    fromCheckpointSeq,
-    completed,
-    toResume,
-    needsHuman,
-    outcome: needsHuman.length > 0 ? 'partially_recovered' : 'recovered',
-  });
-}
-
-export async function runResumeCommand(
-  options: ResumeCommandOptions,
-  deps: CliDeps = {},
-): Promise<ExitCode> {
-  const cwd = deps.cwd ?? process.cwd();
-  const env = deps.env ?? process.env;
-  const io = deps.io ?? defaultCliIo;
-
-  if (!options.runId || options.runId.trim().length === 0) {
+export async function runResumeCommand(o: ResumeCommandOptions, deps: CliDeps = {}): Promise<ExitCode> {
+  const c = commandEnv(deps);
+  const { cwd, env, io } = c;
+  const runId = o.runId?.trim();
+  if (!runId) {
     io.stderr('Missing required option: --run-id <id>');
     return EXIT_USAGE;
   }
+  const runsDir = runsDirOf(c, o);
+  const state = await loadRun(runsDir, runId);
+  // A corrupt state may be rebuilt from a checkpoint; that is for the recovery plan to decide.
+  if (!state.ok && state.error.code !== 'STATE_CORRUPT') return reportFailure(io, state.error, o.json);
 
-  const runId = options.runId.trim();
-  const runsDir = resolveRunsDir(cwd, options.runsDir, env['NIGHTGUARD_RUNS_DIR']);
-  const stateRes = loadValidatedRunState(runsDir, runId);
-  if (!stateRes.ok) {
-    if (options.json) {
-      io.stdout(JSON.stringify({ ok: false, error: stateRes.error }));
-    } else {
-      io.stderr(`[${stateRes.error.code}] ${stateRes.error.message}`);
+  const loaded = loadConfig(c, o);
+  if (!loaded.ok) return reportFailure(io, loaded.error, o.json);
+  const config = loaded.value;
+  const options = state.ok ? state.value.session.options : undefined;
+  const workflows = options?.workflows ?? ['tech_debt' as const];
+  if (!o.dryRun && !o.internalChild) {
+    const only = prerequisites(workflows, options?.dryRun ?? false);
+    const failed = (await runDoctorChecks({ only, cwd, env, config }, deps)).filter(
+      (x) => x.required && x.status === 'fail',
+    );
+    if (failed.length) {
+      if (o.json)
+        io.stdout(JSON.stringify({ ok: false, code: 'PREREQUISITES_FAILED', failedChecks: failed }));
+      else
+        io.stderr(
+          ['Prerequisites failed, nothing was resumed:', ...failed.map((x) => `  ${x.id}: ${x.detail}`)].join(
+            '\n',
+          ),
+        );
+      return EXIT_CONFIG_OR_PREREQ;
     }
-    return stateRes.error.code === 'RUN_NOT_FOUND' ? EXIT_NOT_FOUND : EXIT_STATE_CORRUPT;
   }
+  const needGitHub =
+    workflows.includes('pr_monitoring') ||
+    (workflows.includes('tech_debt') && !options?.dryRun && config.github.createPullRequests);
+  const target = await openTarget({ config, cwd, env, needGitHub }, deps);
+  if (!target.ok) return reportFailure(io, target.error, o.json, EXIT_CONFIG_OR_PREREQ);
+  const compose = (dir: string) =>
+    composeRun({ runId, config, cwd, env, runsDir: dir, target: target.value }, deps);
 
-  const lockStatus = checkActiveLock(cwd, stateRes.value.session.repositoryId);
-  if (lockStatus.locked) {
-    const msg = `[RUN_LOCKED] Another NightGuard run (${lockStatus.runId ?? 'unknown'}, pid ${lockStatus.pid}) holds the lock for repository ${stateRes.value.session.repositoryId}.`;
-    if (options.json) {
-      io.stdout(JSON.stringify({ ok: false, code: 'RUN_LOCKED', message: msg }));
-    } else {
-      io.stderr(msg);
-    }
-    return EXIT_RUN_LOCKED;
-  }
-
-  const planRes = deps.recoveryService
-    ? await deps.recoveryService.plan(runId)
-    : buildFallbackRecoveryPlan(runsDir, stateRes.value);
-
-  if (!planRes.ok) {
-    if (options.json) {
-      io.stdout(JSON.stringify({ ok: false, error: planRes.error }));
-    } else {
-      io.stderr(`[${planRes.error.code}] ${planRes.error.message}`);
-    }
-    if (planRes.error.code === 'RUN_NOT_FOUND') return EXIT_NOT_FOUND;
-    if (planRes.error.code === 'RUN_LOCKED') return EXIT_RUN_LOCKED;
-    if (
-      planRes.error.code === 'STATE_CORRUPT' ||
-      planRes.error.code === 'STATE_INCOMPATIBLE' ||
-      planRes.error.code === 'RECOVERY_UNSAFE'
-    ) {
-      return EXIT_STATE_CORRUPT;
-    }
-    return EXIT_FAILED;
-  }
-
-  const record = planRes.value;
-
-  if (options.json) {
-    io.stdout(JSON.stringify({ ok: record.outcome !== 'failed', dryRun: Boolean(options.dryRun), recovery: record }, null, 2));
-  } else {
-    io.stdout(`Recovery plan for ${record.runId} (from checkpoint #${record.fromCheckpointSeq}):`);
-    io.stdout(`  Outcome: ${record.outcome}`);
-    io.stdout(`  Completed preserved: ${record.completed.length}`);
-    io.stdout(`  Tasks to resume: ${record.toResume.length}`);
-    for (const item of record.toResume) {
-      io.stdout(`    - ${item.taskId} (${item.action})`);
-    }
-    if (record.needsHuman.length > 0) {
-      io.stdout(`  Needs human review: ${record.needsHuman.length}`);
-      for (const h of record.needsHuman) {
-        io.stdout(`    - ${h.taskId}: ${h.reason}`);
-      }
+  if (o.dryRun) {
+    const copy = await mkdtemp(join(tmpdir(), 'ng-resume-plan-'));
+    try {
+      await cp(join(runsDir, runId), join(copy, runId), { recursive: true });
+      const run = compose(copy);
+      const plan = await run.recovery.plan(runId);
+      await run.close();
+      if (!plan.ok) return reportFailure(io, plan.error, o.json);
+      if (o.json) io.stdout(JSON.stringify({ ok: true, dryRun: true, recovery: plan.value }, null, 2));
+      else printPlan(io, plan.value);
+      return EXIT_OK;
+    } finally {
+      await rm(copy, { recursive: true, force: true });
     }
   }
 
-  if (record.outcome === 'failed') {
-    return EXIT_STATE_CORRUPT;
-  }
-
-  if (options.dryRun) {
+  if (o.detach) {
+    const store = new FileStateStore({ runsDir });
+    let afterSeq = 0;
+    for await (const e of store.readEvents(runId)) afterSeq = e.seq;
+    const logPath = join(runsDir, runId, 'night-shift.log');
+    const globals = [
+      ...(o.configPath ? ['--config', o.configPath] : []),
+      ...(o.runsDir ? ['--runs-dir', o.runsDir] : []),
+      ...(o.logLevel ? ['--log-level', o.logLevel] : []),
+    ];
+    const child = await spawnDetached(
+      {
+        runId,
+        entry: deps.entry ?? (process.argv[1] as string),
+        args: [...globals, 'resume'],
+        logPath,
+        cwd,
+        afterSeq,
+        startedBy: ['recovery.completed'],
+        waitMs: 120_000,
+      },
+      store,
+    );
+    if (!child.ok) {
+      const code = child.error.details?.exitCode;
+      return reportFailure(
+        io,
+        child.error,
+        o.json,
+        typeof code === 'number' && code > 0 ? (code as ExitCode) : EXIT_FAILED,
+      );
+    }
+    if (o.json) io.stdout(JSON.stringify({ runId, pid: child.value.pid, logPath }));
+    else io.stdout(`Run ${runId} resumed in the background (pid ${child.value.pid})\nLog: ${logPath}`);
     return EXIT_OK;
   }
 
-  if (deps.recoveryService) {
-    await deps.recoveryService.apply(record);
-  }
-
-  if (deps.workflowEngine) {
-    await deps.workflowEngine.resume(runId, record);
-  }
-
-  return EXIT_OK;
+  const run = compose(runsDir);
+  const out = await resumeSession({
+    ...run.session,
+    runId,
+    repositoryId: target.value.repository.repositoryId,
+    onPlanned: (record) => {
+      if (o.json) io.stdout(JSON.stringify({ runId, recovery: record }));
+      else printPlan(io, record);
+    },
+  });
+  await run.close();
+  return reportOutcome(io, out, o.json);
 }

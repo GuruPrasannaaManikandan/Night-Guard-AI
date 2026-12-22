@@ -1,13 +1,8 @@
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import {
-  err,
-  makeError,
-  ok,
-  type EventBus,
-  type MorningReport,
-  type Result,
-} from '../contracts/index.js';
+import type { EventBus, MorningReport, Result } from '../contracts/index.js';
+import { fail, makeError, ok } from '../core/errors.js';
+import { REPORT_INPUTS } from './ReportBuilder.js';
 import { renderHtml } from './renderHtml.js';
 import { renderJson } from './renderJson.js';
 import { renderMarkdown } from './renderMarkdown.js';
@@ -32,11 +27,38 @@ function writeAtomicText(filePath: string, content: string): void {
   renameSync(tmpPath, filePath);
 }
 
+export interface ReportRendererOptions {
+  /** For renderAll: files go to `<runsDir>/<runId>/`. */
+  runsDir?: string;
+  /** Named next to the reporter agent's paragraph. */
+  model?: string;
+  eventBus?: EventBus;
+}
+
 export class ReportRenderer {
-  async render(
-    report: MorningReport,
-    options: ReportRenderOptions,
-  ): Promise<Result<RenderedReportFile[]>> {
+  constructor(private readonly o: ReportRendererOptions = {}) {}
+
+  /**
+   * Orchestration's port (C13): all formats into the run directory. The reporter agent's paragraph is stored,
+   * so a report that is generated again later still has it.
+   */
+  async renderAll(report: MorningReport, narrative?: string): Promise<Result<string[]>> {
+    const outDir = join(this.o.runsDir ?? 'runs', report.runId);
+    const text = narrative?.trim();
+    const full: MorningReport = text
+      ? { ...report, narrative: { text, generatedBy: 'reporter-agent', model: this.o.model ?? 'unknown' } }
+      : report;
+    const written = await this.render(full, {
+      format: 'all',
+      outDir,
+      ...(this.o.eventBus ? { eventBus: this.o.eventBus } : {}),
+    });
+    if (!written.ok) return written;
+    if (text) writeAtomicText(join(outDir, REPORT_INPUTS.narrative), JSON.stringify(full.narrative, null, 2));
+    return ok(written.value.map((f) => f.path));
+  }
+
+  async render(report: MorningReport, options: ReportRenderOptions): Promise<Result<RenderedReportFile[]>> {
     const formats: ('md' | 'json' | 'html')[] =
       options.format === 'all' ? ['md', 'json', 'html'] : [options.format];
 
@@ -53,17 +75,14 @@ export class ReportRenderer {
     try {
       mkdirSync(options.outDir, { recursive: true });
     } catch (e) {
-      return err(
-        makeError({
-          code: 'REPORT_WRITE_FAILED',
-          category: 'internal',
-          message: `Failed to create report output directory "${options.outDir}": ${e instanceof Error ? e.message : String(e)}`,
-          component: 'reporting/ReportRenderer',
-          operation: 'render',
-          retryable: false,
-          runId: report.runId,
-          details: { outDir: options.outDir },
-        }),
+      return fail(
+        makeError(
+          'REPORT_WRITE_FAILED',
+          `Failed to create report output directory "${options.outDir}": ${e instanceof Error ? e.message : String(e)}`,
+          'reporting/ReportRenderer',
+          'render',
+          { runId: report.runId, details: { outDir: options.outDir } },
+        ),
       );
     }
 
@@ -86,17 +105,14 @@ export class ReportRenderer {
         writeAtomicText(filePath, content);
         written.push({ format: fmt, path: filePath });
       } catch (e) {
-        return err(
-          makeError({
-            code: 'REPORT_WRITE_FAILED',
-            category: 'internal',
-            message: `Failed to write ${fileName} to "${filePath}": ${e instanceof Error ? e.message : String(e)}`,
-            component: 'reporting/ReportRenderer',
-            operation: 'render',
-            retryable: false,
-            runId: report.runId,
-            details: { filePath, format: fmt },
-          }),
+        return fail(
+          makeError(
+            'REPORT_WRITE_FAILED',
+            `Failed to write ${fileName} to "${filePath}": ${e instanceof Error ? e.message : String(e)}`,
+            'reporting/ReportRenderer',
+            'render',
+            { runId: report.runId, details: { filePath, format: fmt } },
+          ),
         );
       }
     }

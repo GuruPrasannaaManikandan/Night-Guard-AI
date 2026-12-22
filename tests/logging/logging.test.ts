@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { validateLogFile } from '../../scripts/validate-logs.js';
-import { makeError, type EventBus, type ExecutionEvent } from '../../src/contracts/index.js';
+import type { EventBus, ExecutionEvent } from '../../src/contracts/index.js';
+import { makeError } from '../../src/core/errors.js';
 import { EventLogSink } from '../../src/logging/EventLogSink.js';
 import { createRunLogger, Logger, reportError, setReportErrorHook } from '../../src/logging/Logger.js';
 import { Redactor } from '../../src/logging/Redactor.js';
@@ -84,7 +85,12 @@ describe('F79-F82 — Logger, Redactor, EventLogSink, and validate-logs', () => 
     const hooks = sink.createOmegaHooks();
     hooks.onAgentStart({ agentId: 'planner', taskId: 't-aaaaaaaaaaaaaaaa', stage: 'plan' });
     hooks.onHandoff({ from: 'planner', to: 'repair', taskId: 't-aaaaaaaaaaaaaaaa' });
-    hooks.onAgentEnd({ agentId: 'planner', taskId: 't-aaaaaaaaaaaaaaaa', status: 'succeeded', durationMs: 42 });
+    hooks.onAgentEnd({
+      agentId: 'planner',
+      taskId: 't-aaaaaaaaaaaaaaaa',
+      status: 'succeeded',
+      durationMs: 42,
+    });
 
     // Recovery sequence (F82)
     for (const type of [
@@ -157,16 +163,13 @@ describe('F79-F82 — Logger, Redactor, EventLogSink, and validate-logs', () => 
       hookedErrors.push(ngErr.code);
     });
 
-    const errWithSecret = makeError({
-      code: 'GITHUB_AUTH_FAILED',
-      category: 'auth',
-      message: 'Failed auth with ghp_1234567890abcdefghijklmnop',
-      component: 'integrations/github',
-      operation: 'getRepository',
-      retryable: false,
-      runId: 'ng-20261222-013005-a1b2c3',
-      details: { header: 'Bearer secret123456' },
-    });
+    const errWithSecret = makeError(
+      'GITHUB_AUTH_FAILED',
+      'Failed auth with ghp_1234567890abcdefghijklmnop',
+      'integrations/github',
+      'getRepository',
+      { runId: 'ng-20261222-013005-a1b2c3', details: { header: 'Bearer secret123456' } },
+    );
 
     reportError(errWithSecret, logger);
     await logger.flush();

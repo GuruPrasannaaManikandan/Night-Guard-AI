@@ -2,16 +2,8 @@ import { mkdirSync, createWriteStream } from 'node:fs';
 import { dirname } from 'node:path';
 import type { Writable } from 'node:stream';
 import pino, { type DestinationStream, type Logger as PinoLogger } from 'pino';
-import {
-  isNightGuardError,
-  makeError,
-  type AgentId,
-  type EventType,
-  type LogRecord,
-  type NightGuardError,
-  type RunId,
-  type TaskId,
-} from '../contracts/index.js';
+import type { AgentId, EventType, LogRecord, NightGuardError, RunId, TaskId } from '../contracts/index.js';
+import { isNightGuardError, makeError } from '../core/errors.js';
 import { defaultRedactor, type Redactor } from './Redactor.js';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
@@ -38,10 +30,7 @@ export interface LogMeta {
   error?: NightGuardError;
 }
 
-export type ReportErrorHook = (
-  error: NightGuardError,
-  context?: Record<string, unknown>,
-) => void;
+export type ReportErrorHook = (error: NightGuardError, context?: Record<string, unknown>) => void;
 
 let reportErrorHook: ReportErrorHook | null = null;
 
@@ -58,10 +47,7 @@ const LEVEL_TO_LABEL: Record<number, LogLevel> = {
   60: 'error',
 };
 
-function createPinoInstance(
-  level: LogLevel,
-  destination: Writable | DestinationStream,
-): PinoLogger {
+function createPinoInstance(level: LogLevel, destination: Writable | DestinationStream): PinoLogger {
   return pino(
     {
       level,
@@ -118,12 +104,7 @@ export class Logger {
     this.pinoLogger = createPinoInstance(options.level ?? 'info', dest);
   }
 
-  child(bindings: {
-    component?: string;
-    runId?: RunId;
-    taskId?: TaskId;
-    agentId?: AgentId;
-  }): Logger {
+  child(bindings: { component?: string; runId?: RunId; taskId?: TaskId; agentId?: AgentId }): Logger {
     return new Logger(
       {
         component: bindings.component ?? this.component,
@@ -183,7 +164,10 @@ export class Logger {
     return this.write('error', msg, meta);
   }
 
-  logError(err: NightGuardError | unknown, context?: { component?: string; operation?: string; taskId?: TaskId; agentId?: AgentId }): LogRecord {
+  logError(
+    err: NightGuardError | unknown,
+    context?: { component?: string; operation?: string; taskId?: TaskId; agentId?: AgentId },
+  ): LogRecord {
     const ngErr = normalizeToNightGuardError(err, {
       component: context?.component ?? this.component,
       operation: context?.operation ?? 'unknown',
@@ -236,18 +220,9 @@ export function normalizeToNightGuardError(
   }
 
   const rawMessage = err instanceof Error ? err.message : String(err);
-  const cause =
-    err instanceof Error
-      ? { name: err.name, message: redactor.redact(err.message) }
-      : undefined;
+  const cause = err instanceof Error ? { name: err.name, message: redactor.redact(err.message) } : undefined;
 
-  return makeError({
-    code: 'AGENT_RUN_FAILED',
-    category: 'internal',
-    message: redactor.redact(rawMessage),
-    component: ctx.component,
-    operation: ctx.operation,
-    retryable: false,
+  return makeError('AGENT_RUN_FAILED', redactor.redact(rawMessage), ctx.component, ctx.operation, {
     runId: ctx.runId,
     taskId: ctx.taskId,
     cause,
@@ -261,7 +236,13 @@ export function normalizeToNightGuardError(
 export function reportError(
   err: unknown,
   logger?: Logger,
-  context?: { component?: string; operation?: string; runId?: RunId; taskId?: TaskId; details?: Record<string, unknown> },
+  context?: {
+    component?: string;
+    operation?: string;
+    runId?: RunId;
+    taskId?: TaskId;
+    details?: Record<string, unknown>;
+  },
 ): NightGuardError {
   const ngErr = normalizeToNightGuardError(err, {
     component: context?.component ?? 'nightguard',

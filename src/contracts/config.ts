@@ -29,6 +29,10 @@ export interface NightGuardConfig {
   verification: {
     buildCommand?: string;
     testCommand?: string;
+    /** C27: runs in each fresh worktree first. Unset: detected from the lockfile. '': never. */
+    installCommand?: string;
+    /** JUnit report the test command writes, relative to the worktree: gives per-test results (doc 03 §2.2). */
+    junitPath?: string;
     regression: boolean;
     commandTimeoutSec: number;
     qualityGateTimeoutSec: number;

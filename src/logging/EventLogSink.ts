@@ -16,7 +16,12 @@ export interface EventLogSinkOptions {
 
 export interface OmegaHookCallbacks {
   onAgentStart(info: { agentId: AgentId; taskId?: TaskId; stage?: string }): void;
-  onAgentEnd(info: { agentId: AgentId; taskId?: TaskId; status: 'succeeded' | 'failed'; durationMs?: number }): void;
+  onAgentEnd(info: {
+    agentId: AgentId;
+    taskId?: TaskId;
+    status: 'succeeded' | 'failed';
+    durationMs?: number;
+  }): void;
   onHandoff(info: { from: AgentId; to: AgentId; taskId: TaskId; outputRef?: string }): void;
 }
 
@@ -182,6 +187,10 @@ export class EventLogSink {
     while (existsSync(join(this.runDir, `night-shift.${n}.log`))) {
       n += 1;
     }
-    renameSync(this.humanLogPath, join(this.runDir, `night-shift.${n}.log`));
+    try {
+      renameSync(this.humanLogPath, join(this.runDir, `night-shift.${n}.log`));
+    } catch {
+      // another process has the file open (Windows): keep appending to it
+    }
   }
 }

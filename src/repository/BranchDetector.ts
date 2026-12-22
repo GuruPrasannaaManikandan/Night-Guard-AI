@@ -1,12 +1,5 @@
-import {
-  err,
-  makeError,
-  ok,
-  type BranchInfo,
-  type GitHubRepository,
-  type RepositoryContext,
-  type Result,
-} from '../contracts/index.js';
+import type { BranchInfo, GitHubRepository, RepositoryContext, Result } from '../contracts/index.js';
+import { fail, makeError, ok } from '../core/errors.js';
 import { defaultGit, type Git } from './git.js';
 
 export interface BranchDetectOptions {
@@ -63,17 +56,14 @@ export class DefaultBranchDetector implements BranchDetector {
     }
 
     if (!defaultBranch || !source) {
-      return err(
-        makeError({
-          code: 'BRANCH_UNKNOWN',
-          category: 'state',
-          message:
-            'Could not determine the repository default branch from GitHub metadata, origin/HEAD, or repository.defaultBranchOverride.',
-          component: 'repository/BranchDetector',
-          operation: 'detect',
-          retryable: false,
-          details: { rootPath: ctx.rootPath, localBranches },
-        }),
+      return fail(
+        makeError(
+          'BRANCH_UNKNOWN',
+          'Could not determine the repository default branch from GitHub metadata, origin/HEAD, or repository.defaultBranchOverride.',
+          'repository/BranchDetector',
+          'detect',
+          { details: { rootPath: ctx.rootPath, localBranches } },
+        ),
       );
     }
 
@@ -86,9 +76,19 @@ export class DefaultBranchDetector implements BranchDetector {
       const localRefRes = await this.git.revParse(ctx.rootPath, [`refs/heads/${defaultBranch}`]);
       if (localRefRes.exitCode === 0) {
         defaultBranchSha = localRefRes.stdout.trim();
-      } else {
-        defaultBranchSha = headSha;
       }
+    }
+    if (!defaultBranchSha) {
+      // Repairs start from this commit: whatever is checked out is not a substitute for it.
+      return fail(
+        makeError(
+          'BRANCH_UNKNOWN',
+          `The default branch "${defaultBranch}" has no local or origin ref in ${ctx.rootPath}. Run "git fetch origin".`,
+          'repository/BranchDetector',
+          'detect',
+          { details: { rootPath: ctx.rootPath, defaultBranch } },
+        ),
+      );
     }
 
     const protectedSet = new Set<string>([defaultBranch, ...(opts?.extraProtectedBranches ?? [])]);

@@ -58,15 +58,9 @@ describe('F04 — BranchDetector', () => {
     expect(res.value.source).toBe('origin_head');
     expect(res.value.protectedBranches).toContain('main');
     expect(res.value.localBranches).toEqual(
-      expect.arrayContaining([
-        'main',
-        'feature/demo',
-        'nightguard/ng-20261222-013005-a1b2c3/sonar-12345678',
-      ]),
+      expect.arrayContaining(['main', 'feature/demo', 'nightguard/ng-20261222-013005-a1b2c3/sonar-12345678']),
     );
-    expect(res.value.repairBranches).toEqual([
-      'nightguard/ng-20261222-013005-a1b2c3/sonar-12345678',
-    ]);
+    expect(res.value.repairBranches).toEqual(['nightguard/ng-20261222-013005-a1b2c3/sonar-12345678']);
   });
 
   it('reports detached HEAD with current: null', async () => {

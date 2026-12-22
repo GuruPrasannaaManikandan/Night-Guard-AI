@@ -1,31 +1,29 @@
-import { createRequire } from 'node:module';
-import { resolve } from 'node:path';
-import { execa } from 'execa';
-import { ConfigLoader } from '../../config/ConfigLoader.js';
-import type { NightGuardConfig } from '../../config/schema.js';
-import type { GitHubRepository, RepositoryContext } from '../../contracts/index.js';
-import { OctokitGitHubAdapter } from '../../integrations/github/GitHubAdapter.js';
-import { defaultRedactor } from '../../logging/Redactor.js';
-import { DefaultBranchDetector } from '../../repository/BranchDetector.js';
-import { defaultGit } from '../../repository/git.js';
-import { LocalRepositoryAdapter } from '../../repository/RepositoryAdapter.js';
-import {
-  defaultCliIo,
-  type CliDeps,
-  type DoctorCheckResult,
-  type DoctorCheckStatus,
-  type DoctorReport,
-} from '../deps.js';
+/**
+ * `nightguard doctor` (F95): live checks of everything an unattended run depends on, through the same clients
+ * the run uses. A credential that is present but rejected is a failure.
+ */
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import type { NightGuardError } from '../../contracts/common.js';
+import type { NightGuardConfig } from '../../contracts/config.js';
+import { newRunId } from '../../contracts/ids.js';
+import type { RepositoryContext } from '../../contracts/repository.js';
+import { toNightGuardError } from '../../core/errors.js';
+import { OctokitGitHubAdapter } from '../../integrations/github/index.js';
+import { HttpSonarClient } from '../../integrations/sonarqube/index.js';
+import { CliTirionAdapter } from '../../integrations/tirion/index.js';
+import { Redactor } from '../../logging/index.js';
+import { OmegaRuntimeFactory } from '../../orchestration/index.js';
+import { DefaultBranchDetector, LocalRepositoryAdapter, defaultGit } from '../../repository/index.js';
+import type { CliDeps, DoctorCheckResult, DoctorCheckStatus, DoctorReport } from '../deps.js';
 import { EXIT_CONFIG_OR_PREREQ, EXIT_OK, EXIT_USAGE, type ExitCode } from '../exitCodes.js';
+import { commandEnv, loadConfig, type GlobalOptions } from '../shared.js';
 
 export type { DoctorCheckResult, DoctorCheckStatus, DoctorReport };
 
-export interface DoctorCommandOptions {
+export interface DoctorCommandOptions extends GlobalOptions {
   only?: string;
-  json?: boolean;
-  configPath?: string;
-  runsDir?: string;
-  logLevel?: 'debug' | 'info' | 'warn' | 'error';
 }
 
 export const ALL_DOCTOR_CHECK_IDS = [
@@ -43,553 +41,251 @@ export const ALL_DOCTOR_CHECK_IDS = [
   'tirion.binary',
   'tirion.auth',
 ] as const;
+type CheckId = (typeof ALL_DOCTOR_CHECK_IDS)[number];
+type Verdict = [DoctorCheckStatus, string];
 
-function parseSemver(version: string): [number, number, number] {
-  const cleaned = version.replace(/^v/, '').split('-')[0] ?? '0.0.0';
-  const parts = cleaned.split('.').map((p) => Number.parseInt(p, 10) || 0);
-  return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0];
-}
-
-function compareSemver(a: [number, number, number], b: [number, number, number]): number {
-  for (let i = 0; i < 3; i += 1) {
-    if (a[i]! !== b[i]!) return a[i]! - b[i]!;
+const MIN_NODE = [22, 18, 0];
+const MIN_GIT = [2, 30, 0];
+function atLeast(version: string, min: readonly number[]): boolean {
+  const have = version.replace(/^v/, '').split(/[.-]/).map(Number);
+  for (let i = 0; i < min.length; i++) {
+    const diff = (have[i] || 0) - (min[i] as number);
+    if (diff !== 0) return diff > 0;
   }
-  return 0;
+  return true;
 }
-
-function inferProviderKeyForModel(model: string): string | null {
-  const lower = model.toLowerCase();
-  if (lower.startsWith('openai:')) return 'OPENAI_API_KEY';
-  if (lower.startsWith('anthropic:')) return 'ANTHROPIC_API_KEY';
-  if (lower.startsWith('google:') || lower.startsWith('gemini:')) return 'GEMINI_API_KEY';
-  return null;
-}
+const because = (e: NightGuardError): Verdict => ['fail', `[${e.code}] ${e.message}`];
 
 export async function runDoctorChecks(
-  opts: {
+  o: {
     only?: string[];
     cwd: string;
     env: Record<string, string | undefined>;
     configPath?: string;
+    /** Loaded already, with the command line's overrides. */
+    config?: NightGuardConfig;
   },
   deps: CliDeps = {},
 ): Promise<DoctorCheckResult[]> {
-  if (deps.doctorRunner) {
-    return deps.doctorRunner(opts);
-  }
-
-  const selected = new Set<string>(opts.only ?? ALL_DOCTOR_CHECK_IDS);
-  const want = (id: string): boolean => selected.has(id);
-  const results: DoctorCheckResult[] = [];
+  if (deps.doctorRunner) return deps.doctorRunner(o);
+  const { cwd, env } = o;
+  const only = new Set<string>(o.only ?? ALL_DOCTOR_CHECK_IDS);
   const git = deps.git ?? defaultGit;
+  const loaded = o.config
+    ? ({ ok: true, value: o.config } as const)
+    : loadConfig(commandEnv({ ...deps, cwd, env }), o.configPath ? { configPath: o.configPath } : {});
+  const config = loaded.ok ? loaded.value : undefined;
+  const techDebt = config?.workflows.tech_debt ?? true;
+  const publishes = techDebt && (config?.github.createPullRequests ?? true);
+  const usesGitHub = publishes || Boolean(config?.workflows.pr_monitoring);
 
-  // 1. node (>= 22.18.0)
-  if (want('node')) {
-    const cur = parseSemver(process.versions.node);
-    const min: [number, number, number] = [22, 18, 0];
-    const ok = compareSemver(cur, min) >= 0;
-    results.push({
-      id: 'node',
-      status: ok ? 'pass' : 'fail',
-      detail: ok
-        ? `Node.js v${process.versions.node} (>= 22.18.0)`
-        : `Node.js v${process.versions.node} is below minimum required >= 22.18.0`,
-      required: true,
-    });
-  }
-
-  // 2. git (>= 2.30.0)
-  if (want('git')) {
-    const ver = await git.version();
-    if (!ver) {
-      results.push({
-        id: 'git',
-        status: 'fail',
-        detail: 'git binary not found on PATH',
-        required: true,
-      });
-    } else {
-      const ok = compareSemver(parseSemver(ver), [2, 30, 0]) >= 0;
-      results.push({
-        id: 'git',
-        status: ok ? 'pass' : 'fail',
-        detail: ok ? `git ${ver} (>= 2.30)` : `git ${ver} is below minimum required 2.30`,
-        required: true,
-      });
+  const results: DoctorCheckResult[] = [];
+  const redactor = new Redactor({ env });
+  /** A check that cannot be made is a failure when the run needs it, else `not_configured`. */
+  const check = async (id: CheckId, required: boolean, run: () => Verdict | Promise<Verdict>) => {
+    if (!only.has(id)) return;
+    let verdict: Verdict;
+    try {
+      verdict = await run();
+    } catch (e) {
+      verdict = because(toNightGuardError(e, 'CONFIG_INVALID', 'cli/doctor', id));
     }
-  }
+    const [status, detail] = verdict;
+    results.push({ id, status, detail: redactor.redact(detail), required });
+  };
+  const missing = (required: boolean, what: string): Verdict => [
+    required ? 'fail' : 'not_configured',
+    `${what} is not set`,
+  ];
+  const noConfig: Verdict = ['fail', 'not checked: the configuration could not be loaded'];
 
-  // 3. config
-  let config: NightGuardConfig | null = null;
-  const loader = new ConfigLoader();
-  const cfgRes = loader.load({
-    cwd: opts.cwd,
-    env: opts.env,
-    cli: { configPath: opts.configPath },
-    allowMissingDefault: false,
+  await check('node', true, () => {
+    const v = process.versions.node;
+    return atLeast(v, MIN_NODE)
+      ? ['pass', `Node.js ${v}`]
+      : ['fail', `Node.js ${v} is too old, ${MIN_NODE.join('.')} or later is needed`];
   });
-  if (cfgRes.ok) {
-    config = cfgRes.value;
-  }
-  if (want('config')) {
-    results.push({
-      id: 'config',
-      status: cfgRes.ok ? 'pass' : 'fail',
-      detail: cfgRes.ok ? 'Configuration valid' : `[${cfgRes.error.code}] ${cfgRes.error.message}`,
-      required: true,
-    });
-  }
+  await check('git', true, async () => {
+    const v = await git.version();
+    if (!v) return ['fail', 'git was not found on PATH'];
+    return atLeast(v, MIN_GIT)
+      ? ['pass', `git ${v}`]
+      : ['fail', `git ${v} is too old, 2.30 or later is needed`];
+  });
+  await check('config', true, () => {
+    if (!loaded.ok) return because(loaded.error);
+    if (techDebt && loaded.value.sonar.analysisMode === 'pull_request')
+      return [
+        'fail',
+        'sonar.analysisMode "pull_request" is not implemented yet (doc 03 §2.3); only "branch" works',
+      ];
+    return ['pass', 'configuration valid'];
+  });
 
-  // 4. repo
-  let repoCtx: RepositoryContext | null = null;
+  let repository: RepositoryContext | undefined;
   if (config) {
-    const adapter = new LocalRepositoryAdapter(git);
-    const repoPath = resolve(opts.cwd, config.repository.path);
-    const connectRes = await adapter.connect(repoPath);
-    if (connectRes.ok) {
-      repoCtx = connectRes.value;
-    }
-    if (want('repo')) {
-      if (!connectRes.ok) {
-        results.push({
-          id: 'repo',
-          status: 'fail',
-          detail: `[${connectRes.error.code}] ${connectRes.error.message}`,
-          required: true,
-        });
-      } else {
-        const detector = new DefaultBranchDetector(git);
-        const branchRes = await detector.detect(connectRes.value, {
-          defaultBranchOverride: config.repository.defaultBranchOverride,
-        });
-        results.push({
-          id: 'repo',
-          status: branchRes.ok ? 'pass' : 'warn',
-          detail: branchRes.ok
-            ? `Connected ${connectRes.value.rootPath} (default branch: ${branchRes.value.defaultBranch})`
-            : `Connected ${connectRes.value.rootPath}, but default branch unresolved (${branchRes.error.code})`,
-          required: true,
-        });
-      }
-    }
-  } else if (want('repo')) {
-    results.push({
-      id: 'repo',
-      status: 'fail',
-      detail: 'Skipped: configuration could not be loaded',
-      required: true,
+    const connected = await new LocalRepositoryAdapter(git).connect(resolve(cwd, config.repository.path));
+    if (connected.ok) repository = connected.value;
+    await check('repo', true, async () => {
+      if (!connected.ok) return because(connected.error);
+      const override = config.repository.defaultBranchOverride;
+      const branches = await new DefaultBranchDetector(git).detect(
+        connected.value,
+        override ? { defaultBranchOverride: override } : {},
+      );
+      if (branches.ok)
+        return ['pass', `${connected.value.rootPath} (default branch ${branches.value.defaultBranch})`];
+      return usesGitHub
+        ? ['warn', `${connected.value.rootPath}; the default branch will be read from GitHub`]
+        : because(branches.error);
+    });
+  } else await check('repo', true, () => noConfig);
+
+  if (only.has('github.auth') || only.has('github.push')) {
+    const token = env.GITHUB_TOKEN;
+    const github =
+      deps.githubAdapterFactory?.(token) ??
+      new OctokitGitHubAdapter({
+        ...(token ? { token } : {}),
+        ...(env.GITHUB_API_URL ? { baseUrl: env.GITHUB_API_URL } : {}),
+      });
+    const meta = token && repository ? await github.getRepository(repository) : undefined;
+    const reachable = (required: boolean): Verdict | undefined => {
+      if (!token) return missing(required, 'GITHUB_TOKEN');
+      if (!repository || !meta) return ['fail', 'not checked: no repository is connected'];
+      return meta.ok ? undefined : because(meta.error);
+    };
+    await check(
+      'github.auth',
+      usesGitHub,
+      () => reachable(usesGitHub) ?? ['pass', meta?.ok ? `GitHub answers for ${meta.value.fullName}` : ''],
+    );
+    await check('github.push', publishes, async () => {
+      const problem = reachable(publishes);
+      if (problem) return problem;
+      const allowed = await github.checkPushPermission();
+      if (!allowed.ok) return because(allowed.error);
+      if (!allowed.value.push) return ['fail', 'GITHUB_TOKEN may not push to this repository'];
+      // The token opens the pull request, but git pushes with its own credentials, and nobody is there at
+      // night to type them. A dry run signs in and changes nothing.
+      const push = await git.run(
+        (repository as RepositoryContext).rootPath,
+        ['push', '--dry-run', 'origin', 'HEAD:refs/heads/nightguard/doctor'],
+        { timeoutSec: 30 },
+      );
+      return push.exitCode === 0
+        ? ['pass', 'the token and git can both push']
+        : [
+            'fail',
+            `the token may push, but "git push" cannot: ${push.stderr.trim().split('\n').at(-1) ?? ''}`,
+          ];
     });
   }
 
-  // 5 & 6. github.auth & github.push
-  const ghToken = opts.env['GITHUB_TOKEN'];
-  const ghRequired = Boolean(config?.github.createPullRequests || config?.workflows.pr_monitoring);
-  const ghAdapter = deps.githubAdapterFactory
-    ? deps.githubAdapterFactory(ghToken)
-    : new OctokitGitHubAdapter({ token: ghToken });
-  let ghRepo: GitHubRepository | null = null;
-
-  if (want('github.auth') || want('github.push')) {
-    if (!ghToken) {
-      if (want('github.auth')) {
-        results.push({
-          id: 'github.auth',
-          status: ghRequired ? 'fail' : 'not_configured',
-          detail: 'GITHUB_TOKEN environment variable is not set',
-          required: ghRequired,
-        });
-      }
-      if (want('github.push')) {
-        results.push({
-          id: 'github.push',
-          status: ghRequired ? 'fail' : 'not_configured',
-          detail: 'Skipped: GITHUB_TOKEN is not set',
-          required: Boolean(config?.github.createPullRequests),
-        });
-      }
-    } else if (!repoCtx) {
-      if (want('github.auth')) {
-        results.push({
-          id: 'github.auth',
-          status: 'fail',
-          detail: 'Cannot verify GitHub repository without connected local repository',
-          required: ghRequired,
-        });
-      }
-      if (want('github.push')) {
-        results.push({
-          id: 'github.push',
-          status: 'fail',
-          detail: 'Cannot verify GitHub push permission without connected repository',
-          required: Boolean(config?.github.createPullRequests),
-        });
-      }
-    } else {
-      const repoRes = await ghAdapter.getRepository(repoCtx);
-      if (repoRes.ok) {
-        ghRepo = repoRes.value;
-      }
-      if (want('github.auth')) {
-        results.push({
-          id: 'github.auth',
-          status: repoRes.ok ? 'pass' : 'fail',
-          detail: repoRes.ok
-            ? `Authenticated to ${repoRes.value.fullName} (default: ${repoRes.value.defaultBranch})`
-            : `[${repoRes.error.code}] ${repoRes.error.message}`,
-          required: ghRequired,
-        });
-      }
-      if (want('github.push')) {
-        if (!ghRepo) {
-          results.push({
-            id: 'github.push',
-            status: 'fail',
-            detail: 'Skipped: github.auth check failed',
-            required: Boolean(config?.github.createPullRequests),
-          });
-        } else {
-          const pushRes = await ghAdapter.checkPushPermission();
-          results.push({
-            id: 'github.push',
-            status: pushRes.ok && pushRes.value.push ? 'pass' : 'fail',
-            detail: pushRes.ok
-              ? pushRes.value.push
-                ? `Push permission verified on ${ghRepo.fullName}`
-                : `Token does not have push permission on ${ghRepo.fullName}`
-              : `[${pushRes.error.code}] ${pushRes.error.message}`,
-            required: Boolean(config?.github.createPullRequests),
-          });
-        }
-      }
-    }
-  }
-
-  // 7 & 8. sonar.auth & sonar.project
-  const sonarToken = opts.env['SONAR_TOKEN'];
-  const sonarRequired = Boolean(config?.workflows.tech_debt);
-  const sonarBaseUrl = (config?.sonar.baseUrl ?? 'https://sonarcloud.io').replace(/\/+$/, '');
-
-  if (want('sonar.auth')) {
-    if (deps.sonarClient) {
-      const authRes = await deps.sonarClient.validateAuth();
-      results.push({
-        id: 'sonar.auth',
-        status: authRes.ok && authRes.value.valid ? 'pass' : 'fail',
-        detail: authRes.ok
-          ? authRes.value.valid
-            ? 'SonarQube authentication valid'
-            : 'SonarQube token rejected (valid=false)'
-          : `[${authRes.error.code}] ${authRes.error.message}`,
-        required: sonarRequired,
-      });
-    } else if (!sonarToken) {
-      results.push({
-        id: 'sonar.auth',
-        status: sonarRequired ? 'fail' : 'not_configured',
-        detail: 'SONAR_TOKEN environment variable is not set',
-        required: sonarRequired,
-      });
-    } else {
-      try {
-        const resp = await fetch(`${sonarBaseUrl}/api/authentication/validate`, {
-          headers: { Authorization: `Bearer ${sonarToken}` },
-          signal: AbortSignal.timeout(15_000),
-        });
-        if (!resp.ok) {
-          results.push({
-            id: 'sonar.auth',
-            status: 'fail',
-            detail: `SonarQube auth endpoint returned HTTP ${resp.status}`,
-            required: sonarRequired,
-          });
-        } else {
-          const body = (await resp.json()) as { valid?: boolean };
-          results.push({
-            id: 'sonar.auth',
-            status: body.valid ? 'pass' : 'fail',
-            detail: body.valid
-              ? `SonarQube token valid at ${sonarBaseUrl}`
-              : 'SonarQube token rejected (valid=false)',
-            required: sonarRequired,
-          });
-        }
-      } catch (e) {
-        results.push({
-          id: 'sonar.auth',
-          status: 'fail',
-          detail: `SonarQube auth check failed: ${defaultRedactor.redact(e instanceof Error ? e.message : String(e))}`,
-          required: sonarRequired,
-        });
-      }
-    }
-  }
-
-  if (want('sonar.project')) {
-    const projectKey = config?.sonar.projectKey ?? '';
-    if (deps.sonarClient) {
-      const projRes = await deps.sonarClient.getProject();
-      results.push({
-        id: 'sonar.project',
-        status: projRes.ok ? 'pass' : 'fail',
-        detail: projRes.ok
-          ? `SonarQube project "${projRes.value.key}" reachable`
-          : `[${projRes.error.code}] ${projRes.error.message}`,
-        required: sonarRequired,
-      });
-    } else if (!sonarToken || !projectKey) {
-      results.push({
-        id: 'sonar.project',
-        status: sonarRequired ? 'fail' : 'not_configured',
-        detail: !sonarToken
-          ? 'SONAR_TOKEN is not set'
-          : 'sonar.projectKey is not configured in nightguard.config.json',
-        required: sonarRequired,
-      });
-    } else {
-      try {
-        const url = `${sonarBaseUrl}/api/components/show?component=${encodeURIComponent(projectKey)}`;
-        const resp = await fetch(url, {
-          headers: { Authorization: `Bearer ${sonarToken}` },
-          signal: AbortSignal.timeout(15_000),
-        });
-        results.push({
-          id: 'sonar.project',
-          status: resp.ok ? 'pass' : 'fail',
-          detail: resp.ok
-            ? `SonarQube project "${projectKey}" accessible`
-            : `SonarQube project "${projectKey}" returned HTTP ${resp.status}`,
-          required: sonarRequired,
-        });
-      } catch (e) {
-        results.push({
-          id: 'sonar.project',
-          status: 'fail',
-          detail: `SonarQube project check failed: ${defaultRedactor.redact(e instanceof Error ? e.message : String(e))}`,
-          required: sonarRequired,
-        });
-      }
-    }
-  }
-
-  // 9. sonar.scanner
-  if (want('sonar.scanner')) {
-    const req = createRequire(import.meta.url);
-    let scannerFound = false;
-    let detail = 'Neither @sonar/scan nor sonar-scanner binary found';
-    try {
-      req.resolve('@sonar/scan');
-      scannerFound = true;
-      detail = '@sonar/scan package installed';
-    } catch {
-      const scanRes = await execa('sonar-scanner', ['--version'], {
-        shell: false,
-        reject: false,
-        timeout: 10_000,
-      });
-      if (scanRes.exitCode === 0) {
-        scannerFound = true;
-        detail = 'sonar-scanner CLI found on PATH';
-      }
-    }
-    results.push({
-      id: 'sonar.scanner',
-      status: scannerFound ? 'pass' : sonarRequired ? 'warn' : 'not_configured',
-      detail,
-      required: false,
+  const sonar = () =>
+    deps.sonarClient ??
+    new HttpSonarClient({
+      config: (config as NightGuardConfig).sonar,
+      token: env.SONAR_TOKEN,
+      backoffMs: [1_000],
+      timeoutMs: 15_000,
     });
-  }
-
-  // 10 & 11. omega.package & omega.model
-  if (want('omega.package') || want('omega.model')) {
-    const req = createRequire(import.meta.url);
-    let omegaInstalled = false;
+  const noSonar = (): Verdict | undefined =>
+    !config ? noConfig : !env.SONAR_TOKEN && !deps.sonarClient ? missing(techDebt, 'SONAR_TOKEN') : undefined;
+  await check('sonar.auth', techDebt, async () => {
+    const problem = noSonar();
+    if (problem) return problem;
+    const r = await sonar().validateAuth();
+    return r.ok ? ['pass', 'the SonarQube token is valid'] : because(r.error);
+  });
+  await check('sonar.project', techDebt, async () => {
+    const problem = noSonar();
+    if (problem) return problem;
+    if (!config?.sonar.projectKey || !config.sonar.organization)
+      return missing(techDebt, 'sonar.organization / sonar.projectKey');
+    const r = await sonar().getProject();
+    return r.ok ? ['pass', `project ${r.value.key} (${r.value.name})`] : because(r.error);
+  });
+  await check('sonar.scanner', techDebt, async () => {
+    const { NodeCommandRunner } = await import('../../verification/CommandRunner.js');
+    const dir = await mkdtemp(join(tmpdir(), 'ng-doctor-'));
     try {
-      req.resolve('@future-agi/omega-core');
-      omegaInstalled = true;
-    } catch {
-      omegaInstalled = false;
+      const run = { id: 'npx', argv: ['npx', '--version'], cwd: dir, timeoutSec: 30, logDir: dir };
+      const r = await new NodeCommandRunner().run(run);
+      return r.exitCode === 0
+        ? ['pass', 'npx starts; it downloads @sonar/scan when it is first used']
+        : ['fail', 'npx could not be started; the SonarQube scanner runs through it'];
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
+  });
 
+  await check('omega.package', techDebt, () => {
+    import.meta.resolve('@future-agi/omega-core'); // throws when it is not installed
+    return ['pass', '@future-agi/omega-core is installed'];
+  });
+  await check('omega.model', techDebt, async () => {
     if (deps.omegaProbe) {
-      const probeRes = await deps.omegaProbe.probe();
-      if (want('omega.package')) {
-        results.push({
-          id: 'omega.package',
-          status: probeRes.ok ? 'pass' : 'fail',
-          detail: probeRes.ok
-            ? `@future-agi/omega-core ${probeRes.value.packageVersion ?? 'available'}`
-            : `[${probeRes.error.code}] ${probeRes.error.message}`,
-          required: true,
-        });
-      }
-      if (want('omega.model')) {
-        results.push({
-          id: 'omega.model',
-          status: probeRes.ok && probeRes.value.modelReachable ? 'pass' : 'fail',
-          detail: probeRes.ok
-            ? probeRes.value.detail ?? `Model ${config?.omega.model ?? 'configured'} reachable`
-            : `[${probeRes.error.code}] ${probeRes.error.message}`,
-          required: true,
-        });
-      }
-    } else {
-      if (want('omega.package')) {
-        results.push({
-          id: 'omega.package',
-          status: omegaInstalled ? 'pass' : 'fail',
-          detail: omegaInstalled
-            ? '@future-agi/omega-core resolved'
-            : '@future-agi/omega-core is not installed',
-          required: true,
-        });
-      }
-      if (want('omega.model')) {
-        const model = opts.env['OMEGA_MODEL'] ?? config?.omega.model ?? '';
-        const keyName = inferProviderKeyForModel(model);
-        const hasKey = keyName ? Boolean(opts.env[keyName]) : Boolean(opts.env['OPENAI_API_KEY'] || opts.env['ANTHROPIC_API_KEY']);
-        results.push({
-          id: 'omega.model',
-          status: omegaInstalled && model && hasKey ? 'pass' : 'fail',
-          detail: !model
-            ? 'OMEGA_MODEL is not configured'
-            : !hasKey
-              ? `Provider key ${keyName ?? 'OPENAI_API_KEY/ANTHROPIC_API_KEY'} is not set for model "${model}"`
-              : !omegaInstalled
-                ? `Model "${model}" configured, but @future-agi/omega-core is not installed for live ping`
-                : `Model "${model}" configured with provider key`,
-          required: true,
-        });
-      }
+      const r = await deps.omegaProbe.probe();
+      return r.ok ? ['pass', r.value] : because(r.error);
     }
-  }
-
-  // 12 & 13. tirion.binary & tirion.auth
-  const tirionBin = config?.tirion.binary ?? 'tirion';
-  if (want('tirion.binary') || want('tirion.auth')) {
-    if (deps.tirionPreflight) {
-      const pre = await deps.tirionPreflight.preflight();
-      if (want('tirion.binary')) {
-        results.push({
-          id: 'tirion.binary',
-          status: pre.ok ? 'pass' : 'fail',
-          detail: pre.ok ? `tirion ${pre.value.version}` : `[${pre.error.code}] ${pre.error.message}`,
-          required: true,
-        });
-      }
-      if (want('tirion.auth')) {
-        results.push({
-          id: 'tirion.auth',
-          status: pre.ok && pre.value.authConfigured ? 'pass' : 'fail',
-          detail: pre.ok
-            ? pre.value.authConfigured
-              ? 'Tirion provider auth configured'
-              : 'Tirion provider auth not configured'
-            : `[${pre.error.code}] ${pre.error.message}`,
-          required: true,
-        });
-      }
-    } else {
-      const verRes = await execa(tirionBin, ['--version'], {
-        shell: false,
-        reject: false,
-        timeout: 10_000,
-      });
-      const binOk = verRes.exitCode === 0;
-      if (want('tirion.binary')) {
-        results.push({
-          id: 'tirion.binary',
-          status: binOk ? 'pass' : 'fail',
-          detail: binOk
-            ? `${tirionBin}: ${(verRes.stdout || '').trim()}`
-            : `Tirion binary "${tirionBin}" not found or failed (${verRes.stderr || 'ENOENT'})`,
-          required: true,
-        });
-      }
-      if (want('tirion.auth')) {
-        if (!binOk) {
-          results.push({
-            id: 'tirion.auth',
-            status: 'fail',
-            detail: 'Skipped: Tirion binary not available',
-            required: true,
-          });
-        } else {
-          const authRes = await execa(tirionBin, ['auth', 'status', '--json'], {
-            shell: false,
-            reject: false,
-            timeout: 10_000,
-          });
-          const authOk =
-            authRes.exitCode === 0 &&
-            !/no provider is configured/i.test(`${authRes.stdout}\n${authRes.stderr}`);
-          results.push({
-            id: 'tirion.auth',
-            status: authOk ? 'pass' : 'fail',
-            detail: authOk
-              ? 'Tirion auth status healthy'
-              : `Tirion auth check failed: ${defaultRedactor.redact((authRes.stderr || authRes.stdout || 'no provider configured').trim())}`,
-            required: true,
-          });
-        }
-      }
+    if (!config) return noConfig;
+    const storeDir = await mkdtemp(join(tmpdir(), 'ng-doctor-'));
+    try {
+      const { model } = config.omega;
+      const probe = { model, storeDir, maxRunDurationMs: 60_000 };
+      const tools = { scout: [], planner: [], verifier: [], reporter: [] };
+      const r = await OmegaRuntimeFactory.probe(probe, tools, newRunId());
+      return r.ok ? ['pass', `${model} answered`] : because(r.error);
+    } finally {
+      await rm(storeDir, { recursive: true, force: true });
     }
-  }
+  });
 
+  if (only.has('tirion.binary') || only.has('tirion.auth')) {
+    const binary = config?.tirion.binary ?? 'tirion';
+    const tirion = deps.tirionPreflight ?? new CliTirionAdapter({ binary, runsDir: tmpdir(), redactor });
+    const pre = await tirion.preflight();
+    await check('tirion.binary', techDebt, () =>
+      pre.ok ? ['pass', `${binary} ${pre.value.version}`] : because(pre.error),
+    );
+    await check('tirion.auth', techDebt, () => {
+      if (!pre.ok) return ['fail', 'not checked: Tirion does not start'];
+      if (pre.value.authConfigured) return ['pass', 'Tirion has a model provider'];
+      return env.TIRION_CREDENTIALS_JSON
+        ? ['pass', 'TIRION_CREDENTIALS_JSON is set']
+        : ['fail', 'Tirion has no model provider: run "tirion auth login" or set TIRION_CREDENTIALS_JSON'];
+    });
+  }
   return results;
 }
 
-export async function runDoctorCommand(
-  options: DoctorCommandOptions,
-  deps: CliDeps = {},
-): Promise<ExitCode> {
-  const cwd = deps.cwd ?? process.cwd();
-  const env = deps.env ?? process.env;
-  const io = deps.io ?? defaultCliIo;
-
-  let only: string[] | undefined;
-  if (options.only) {
-    only = options.only
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
-    const unknown = only.filter((id) => !(ALL_DOCTOR_CHECK_IDS as readonly string[]).includes(id));
-    if (unknown.length > 0) {
-      io.stderr(`Unknown doctor check id(s): ${unknown.join(', ')}. Valid checks: ${ALL_DOCTOR_CHECK_IDS.join(', ')}`);
-      return EXIT_USAGE;
-    }
+export async function runDoctorCommand(o: DoctorCommandOptions, deps: CliDeps = {}): Promise<ExitCode> {
+  const { cwd, env, io } = commandEnv(deps);
+  const only = o.only
+    ?.split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const unknown = only?.filter((id) => !(ALL_DOCTOR_CHECK_IDS as readonly string[]).includes(id)) ?? [];
+  if (unknown.length) {
+    io.stderr(`Unknown check: ${unknown.join(', ')}. Valid checks: ${ALL_DOCTOR_CHECK_IDS.join(', ')}`);
+    return EXIT_USAGE;
   }
-
   const checks = await runDoctorChecks(
-    {
-      only,
-      cwd,
-      env,
-      configPath: options.configPath,
-    },
+    { ...(only ? { only } : {}), cwd, env, ...(o.configPath ? { configPath: o.configPath } : {}) },
     deps,
   );
-
-  const hasRequiredFailure = checks.some((c) => c.required && c.status === 'fail');
   const report: DoctorReport = {
-    ok: !hasRequiredFailure,
+    ok: !checks.some((c) => c.required && c.status === 'fail'),
     checkedAt: new Date().toISOString(),
     checks,
   };
-
-  if (options.json) {
-    io.stdout(JSON.stringify(report, null, 2));
-  } else {
-    io.stdout('NightGuard Doctor Checks:');
+  if (o.json) io.stdout(JSON.stringify(report, null, 2));
+  else {
+    const width = Math.max(...checks.map((c) => c.id.length)) + 2;
+    for (const c of checks) io.stdout(`${c.id.padEnd(width)}${c.status.toUpperCase().padEnd(16)}${c.detail}`);
     io.stdout('');
-    const maxIdLen = Math.max(...checks.map((c) => c.id.length), 14);
-    for (const check of checks) {
-      const padId = check.id.padEnd(maxIdLen + 2);
-      const statusTag = check.status.toUpperCase().padEnd(14);
-      io.stdout(`  ${padId} ${statusTag} ${check.detail}`);
-    }
-    io.stdout('');
-    io.stdout(report.ok ? 'Doctor summary: PASS' : 'Doctor summary: FAIL (required prerequisites missing)');
+    io.stdout(report.ok ? 'Ready: every required check passed.' : 'Not ready: fix the checks marked FAIL.');
   }
-
   return report.ok ? EXIT_OK : EXIT_CONFIG_OR_PREREQ;
 }

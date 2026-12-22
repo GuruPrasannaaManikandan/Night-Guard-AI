@@ -1,5 +1,5 @@
 export { computeTaskSummary } from './TaskSummary.js';
-export { ReportBuilder, type ReportBuilderOptions } from './ReportBuilder.js';
+export { REPORT_INPUTS, ReportBuilder, type ReportBuilderOptions } from './ReportBuilder.js';
 export { renderMarkdown } from './renderMarkdown.js';
 export { renderHtml, escapeHtml } from './renderHtml.js';
 export {

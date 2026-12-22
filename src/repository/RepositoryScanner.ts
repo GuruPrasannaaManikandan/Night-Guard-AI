@@ -2,15 +2,15 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, extname, join, relative } from 'node:path';
 import fg from 'fast-glob';
 import ignore, { type Ignore } from 'ignore';
-import {
-  makeError,
-  type EventBus,
-  type ManifestKind,
-  type NightGuardError,
-  type RepositoryContext,
-  type RunId,
-  type ScanResult,
+import type {
+  EventBus,
+  ManifestKind,
+  NightGuardError,
+  RepositoryContext,
+  RunId,
+  ScanResult,
 } from '../contracts/index.js';
+import { makeError } from '../core/errors.js';
 
 export interface ScanOptions {
   exclude: string[];
@@ -22,14 +22,7 @@ export interface RepositoryScanner {
   scan(ctx: RepositoryContext, opts: ScanOptions): Promise<ScanResult>;
 }
 
-const DEFAULT_SCAN_EXCLUDES = [
-  '.git',
-  'node_modules',
-  'dist',
-  'build',
-  'coverage',
-  '.nightguard',
-];
+const DEFAULT_SCAN_EXCLUDES = ['.git', 'node_modules', 'dist', 'build', 'coverage', '.nightguard'];
 
 const MANIFEST_MAP: Record<string, ManifestKind> = {
   'package.json': 'npm',
@@ -92,15 +85,13 @@ function buildIgnoreMatcher(rootPath: string, customExcludes: string[], warnings
       ig.add(content);
     } catch (e) {
       warnings.push(
-        makeError({
-          code: 'SCAN_UNREADABLE',
-          category: 'permission',
-          message: `Could not read .gitignore: ${e instanceof Error ? e.message : String(e)}`,
-          component: 'repository/RepositoryScanner',
-          operation: 'scan',
-          retryable: false,
-          details: { path: '.gitignore' },
-        }),
+        makeError(
+          'SCAN_UNREADABLE',
+          `Could not read .gitignore: ${e instanceof Error ? e.message : String(e)}`,
+          'repository/RepositoryScanner',
+          'scan',
+          { details: { path: '.gitignore' } },
+        ),
       );
     }
   }
@@ -123,15 +114,13 @@ function findUnreadableDirs(
     const rel = toPosix(relative(rootPath, currentDir)) || '.';
     unreadableRelDirs.push(rel);
     warnings.push(
-      makeError({
-        code: 'SCAN_UNREADABLE',
-        category: 'permission',
-        message: `Unreadable directory skipped during repository scan: ${rel} (${code ?? 'EACCES'})`,
-        component: 'repository/RepositoryScanner',
-        operation: 'scan',
-        retryable: false,
-        details: { path: rel, errno: code },
-      }),
+      makeError(
+        'SCAN_UNREADABLE',
+        `Unreadable directory skipped during repository scan: ${rel} (${code ?? 'EACCES'})`,
+        'repository/RepositoryScanner',
+        'scan',
+        { details: { path: rel, errno: code } },
+      ),
     );
     return;
   }
@@ -147,7 +136,8 @@ function findUnreadableDirs(
   }
 }
 
-function detectPackageJsonCommands(rootPath: string): { build?: string; test?: string } {
+/** The target's own `build` and `test` scripts (doc 04 §2). */
+export function detectPackageJsonCommands(rootPath: string): { build?: string; test?: string } {
   const pkgPath = join(rootPath, 'package.json');
   if (!existsSync(pkgPath)) return {};
   try {
@@ -225,14 +215,12 @@ export class DefaultRepositoryScanner implements RepositoryScanner {
       });
     } catch (e) {
       warnings.push(
-        makeError({
-          code: 'SCAN_UNREADABLE',
-          category: 'permission',
-          message: `Scan encountered filesystem error: ${e instanceof Error ? e.message : String(e)}`,
-          component: 'repository/RepositoryScanner',
-          operation: 'scan',
-          retryable: false,
-        }),
+        makeError(
+          'SCAN_UNREADABLE',
+          `Scan encountered filesystem error: ${e instanceof Error ? e.message : String(e)}`,
+          'repository/RepositoryScanner',
+          'scan',
+        ),
       );
     }
 
@@ -253,21 +241,19 @@ export class DefaultRepositoryScanner implements RepositoryScanner {
 
     for (const relPath of selected) {
       const fullPath = join(ctx.rootPath, relPath);
-      let sizeBytes = 0;
+      let sizeBytes: number;
       try {
         sizeBytes = statSync(fullPath).size;
       } catch (e) {
         const code = (e as NodeJS.ErrnoException).code;
         warnings.push(
-          makeError({
-            code: 'SCAN_UNREADABLE',
-            category: 'permission',
-            message: `Could not stat file ${relPath}: ${code ?? 'unknown'}`,
-            component: 'repository/RepositoryScanner',
-            operation: 'scan',
-            retryable: false,
-            details: { path: relPath, errno: code },
-          }),
+          makeError(
+            'SCAN_UNREADABLE',
+            `Could not stat file ${relPath}: ${code ?? 'unknown'}`,
+            'repository/RepositoryScanner',
+            'scan',
+            { details: { path: relPath, errno: code } },
+          ),
         );
         continue;
       }

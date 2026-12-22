@@ -3,9 +3,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import dotenv from 'dotenv';
 import type { ZodIssue } from 'zod';
-import { err, makeError, ok, type Result } from '../contracts/index.js';
+import type { Result } from '../contracts/index.js';
+import { fail, makeError, ok } from '../core/errors.js';
 import { SECRET_ENV_KEYS, SECRET_REGEX_SOURCES } from '../logging/Redactor.js';
-import { NightGuardConfigSchema, type NightGuardConfig } from './schema.js';
+import { parseNightGuardConfig, type NightGuardConfig } from './schema.js';
 
 export interface ConfigCliOverrides {
   configPath?: string;
@@ -65,11 +66,7 @@ function scanObjectForSecrets(
   if (value !== null && typeof value === 'object') {
     for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
       const childPath = [...path, key];
-      if (
-        SECRET_KEY_NAME_REGEX.test(key) &&
-        typeof child === 'string' &&
-        child.trim().length > 0
-      ) {
+      if (SECRET_KEY_NAME_REGEX.test(key) && typeof child === 'string' && child.trim().length > 0) {
         return {
           jsonPath: childPath.join('.'),
           reason: `secret-named key "${key}" must be supplied via environment variable, not config file`,
@@ -88,15 +85,15 @@ function formatZodIssue(issue: ZodIssue): string {
   let hint = '';
 
   if (issue.code === 'invalid_type') {
-    hint = ` (expected ${issue.expected}, received ${issue.received})`;
+    hint = ` (expected ${issue.expected})`;
   } else if (issue.code === 'unrecognized_keys') {
     hint = ` (unknown keys: ${issue.keys.join(', ')}; remove unsupported or unsafe keys)`;
   } else if (issue.code === 'too_big') {
     hint = ` (maximum allowed: ${issue.maximum})`;
   } else if (issue.code === 'too_small') {
     hint = ` (minimum allowed: ${issue.minimum})`;
-  } else if (issue.code === 'invalid_enum_value') {
-    hint = ` (allowed values: ${issue.options.join(', ')})`;
+  } else if (issue.code === 'invalid_value') {
+    hint = ` (allowed values: ${issue.values.join(', ')})`;
   }
 
   const example = exampleForPath(path);
@@ -151,9 +148,21 @@ export function maskSecretValue(value: string | undefined): string | null {
   return `${value.slice(0, 3)}****${value.slice(-4)}`;
 }
 
+/** Keys sorted at every level, so the hash depends on the values and not on their order in the file. */
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(
+    Object.keys(value)
+      .sort()
+      .map((k) => [k, canonical(value[k])]),
+  );
+}
+
 export function computeConfigHash(config: NightGuardConfig): string {
-  const normalized = JSON.stringify(config, Object.keys(config).sort());
-  return createHash('sha256').update(normalized).digest('hex');
+  return createHash('sha256')
+    .update(JSON.stringify(canonical(config)))
+    .digest('hex');
 }
 
 export function buildEffectiveConfigView(
@@ -175,17 +184,16 @@ export function buildEffectiveConfigView(
   };
 }
 
+/** `.env` in `cwd` into the process environment; variables that are set already win (doc 04 §4.3). */
+export function loadDotEnv(cwd: string): void {
+  const path = resolve(cwd, '.env');
+  if (existsSync(path)) dotenv.config({ path, override: false, quiet: true });
+}
+
 export class ConfigLoader {
   load(options: ConfigLoadOptions = {}): Result<NightGuardConfig> {
     const cwd = options.cwd ?? process.cwd();
-    const useProcessEnv = options.env === undefined;
-
-    if (options.loadDotEnv !== false && useProcessEnv) {
-      const dotEnvPath = resolve(cwd, '.env');
-      if (existsSync(dotEnvPath)) {
-        dotenv.config({ path: dotEnvPath, override: false });
-      }
-    }
+    if (options.loadDotEnv !== false && options.env === undefined) loadDotEnv(cwd);
 
     const env = options.env ?? process.env;
     const cli = options.cli ?? {};
@@ -200,16 +208,14 @@ export class ConfigLoader {
       try {
         text = readFileSync(configFilePath, 'utf8');
       } catch (e) {
-        return err(
-          makeError({
-            code: 'CONFIG_MISSING',
-            category: 'config',
-            message: `Could not read configuration file at ${configFilePath}: ${e instanceof Error ? e.message : String(e)}`,
-            component: 'config/ConfigLoader',
-            operation: 'load',
-            retryable: false,
-            details: { configFilePath },
-          }),
+        return fail(
+          makeError(
+            'CONFIG_MISSING',
+            `Could not read configuration file at ${configFilePath}: ${e instanceof Error ? e.message : String(e)}`,
+            'config/ConfigLoader',
+            'load',
+            { details: { configFilePath } },
+          ),
         );
       }
 
@@ -217,60 +223,52 @@ export class ConfigLoader {
       try {
         parsed = JSON.parse(text);
       } catch (e) {
-        return err(
-          makeError({
-            code: 'CONFIG_INVALID',
-            category: 'config',
-            message: `Malformed JSON in ${configFilePath}: ${e instanceof Error ? e.message : String(e)}`,
-            component: 'config/ConfigLoader',
-            operation: 'load',
-            retryable: false,
-            details: { configFilePath },
-          }),
+        return fail(
+          makeError(
+            'CONFIG_INVALID',
+            `Malformed JSON in ${configFilePath}: ${e instanceof Error ? e.message : String(e)}`,
+            'config/ConfigLoader',
+            'load',
+            { details: { configFilePath } },
+          ),
         );
       }
 
       if (!isPlainObject(parsed)) {
-        return err(
-          makeError({
-            code: 'CONFIG_INVALID',
-            category: 'config',
-            message: `Configuration file ${configFilePath} must contain a JSON object at root.`,
-            component: 'config/ConfigLoader',
-            operation: 'load',
-            retryable: false,
-            details: { configFilePath },
-          }),
+        return fail(
+          makeError(
+            'CONFIG_INVALID',
+            `Configuration file ${configFilePath} must contain a JSON object at root.`,
+            'config/ConfigLoader',
+            'load',
+            { details: { configFilePath } },
+          ),
         );
       }
 
       const secretHit = scanObjectForSecrets(parsed);
       if (secretHit) {
-        return err(
-          makeError({
-            code: 'CONFIG_SECRET_IN_FILE',
-            category: 'config',
-            message: `Secret value detected in config file at "${secretHit.jsonPath}" (${secretHit.reason}). Secrets must only be provided via environment variables.`,
-            component: 'config/ConfigLoader',
-            operation: 'load',
-            retryable: false,
-            details: { jsonPath: secretHit.jsonPath, configFilePath },
-          }),
+        return fail(
+          makeError(
+            'CONFIG_SECRET_IN_FILE',
+            `Secret value detected in config file at "${secretHit.jsonPath}" (${secretHit.reason}). Secrets must only be provided via environment variables.`,
+            'config/ConfigLoader',
+            'load',
+            { details: { jsonPath: secretHit.jsonPath, configFilePath } },
+          ),
         );
       }
 
       rawFileConfig = cloneJsonObject(parsed);
     } else if (explicitConfigPath || !options.allowMissingDefault) {
-      return err(
-        makeError({
-          code: 'CONFIG_MISSING',
-          category: 'config',
-          message: `Configuration file not found at ${configFilePath}. Run "nightguard init" to create one.`,
-          component: 'config/ConfigLoader',
-          operation: 'load',
-          retryable: false,
-          details: { configFilePath },
-        }),
+      return fail(
+        makeError(
+          'CONFIG_MISSING',
+          `Configuration file not found at ${configFilePath}. Run "nightguard init" to create one.`,
+          'config/ConfigLoader',
+          'load',
+          { details: { configFilePath } },
+        ),
       );
     }
 
@@ -315,26 +313,26 @@ export class ConfigLoader {
       wf['dependencies'] = cli.workflows.includes('dependencies');
     }
 
-    const result = NightGuardConfigSchema.safeParse(merged);
+    const result = parseNightGuardConfig(merged);
     if (!result.success) {
       const formattedIssues = result.error.issues.map(formatZodIssue);
-      return err(
-        makeError({
-          code: 'CONFIG_INVALID',
-          category: 'config',
-          message: `Invalid NightGuard configuration:\n  - ${formattedIssues.join('\n  - ')}`,
-          component: 'config/ConfigLoader',
-          operation: 'load',
-          retryable: false,
-          details: {
-            configFilePath,
-            issues: result.error.issues.map((i) => ({
-              path: i.path.join('.'),
-              code: i.code,
-              message: i.message,
-            })),
+      return fail(
+        makeError(
+          'CONFIG_INVALID',
+          `Invalid NightGuard configuration:\n  - ${formattedIssues.join('\n  - ')}`,
+          'config/ConfigLoader',
+          'load',
+          {
+            details: {
+              configFilePath,
+              issues: result.error.issues.map((i) => ({
+                path: i.path.join('.'),
+                code: i.code,
+                message: i.message,
+              })),
+            },
           },
-        }),
+        ),
       );
     }
 

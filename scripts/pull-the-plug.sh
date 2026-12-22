@@ -7,12 +7,12 @@
 # Precondition (step 1, done by you): `nightguard doctor` passes and
 # `nightguard run --unattended --detach --max-tasks 6` printed RUN_ID.
 #
-# Env: RUN_ID (required), RUNS_DIR (default .nightguard/runs), NG (default nightguard),
+# Env: RUN_ID (required), RUNS_DIR (default runs), NG (default nightguard),
 #      MIN_ACCEPTED (default 2), POLL_SEC (default 10), WAIT_MAX_SEC (default 14400), FINISH_MAX_SEC (default 21600)
 set -euo pipefail
 
 : "${RUN_ID:?set RUN_ID to the run printed by nightguard run}"
-RUNS_DIR="${RUNS_DIR:-.nightguard/runs}"
+RUNS_DIR="${RUNS_DIR:-runs}"
 NG="${NG:-nightguard}"
 MIN_ACCEPTED="${MIN_ACCEPTED:-2}"
 POLL_SEC="${POLL_SEC:-10}"
@@ -22,6 +22,7 @@ RUN_DIR="$RUNS_DIR/$RUN_ID"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT="$RUN_DIR/pull-the-plug"
 mkdir -p "$OUT"
+RUN_ABS="$(cd "$RUN_DIR" && pwd)"
 log() { printf '[pull-the-plug %s] %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$OUT/rehearsal.log"; }
 
 [ -f "$RUN_DIR/state.json" ] || { log "no $RUN_DIR/state.json: wrong RUN_ID or RUNS_DIR"; exit 2; }
@@ -95,7 +96,7 @@ else
 fi
 
 if [ -f "$HERE/compare-report.ts" ]; then
-  node --experimental-strip-types "$HERE/compare-report.ts" "$RUN_DIR" | tee "$OUT/compare-report.txt" || status=1
+  (cd "$HERE/.." && pnpm --silent compare-report "$RUN_ABS") | tee "$OUT/compare-report.txt" || status=1
 else
   log "SKIP (e): scripts/compare-report.ts not present yet (Agneay, X-12)"
 fi

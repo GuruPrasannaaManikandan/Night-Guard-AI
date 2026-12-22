@@ -1,4 +1,11 @@
-export { Redactor, defaultRedactor, redact, REDACTED_MARKER, SECRET_ENV_KEYS, SECRET_REGEX_SOURCES } from './Redactor.js';
+export {
+  Redactor,
+  defaultRedactor,
+  redact,
+  REDACTED_MARKER,
+  SECRET_ENV_KEYS,
+  SECRET_REGEX_SOURCES,
+} from './Redactor.js';
 export { formatEventHuman, formatLogRecordHuman } from './humanFormat.js';
 export {
   Logger,

@@ -15,10 +15,7 @@ function formatKvPairs(data: Record<string, unknown>, redactor: Redactor): strin
 }
 
 export function formatEventHuman(event: ExecutionEvent, redactor: Redactor = defaultRedactor): string {
-  const level =
-    event.error || event.status === 'failed' || event.type.endsWith('.failed')
-      ? 'ERROR'
-      : 'INFO';
+  const level = event.error || event.status === 'failed' || event.type.endsWith('.failed') ? 'ERROR' : 'INFO';
   const segments: string[] = [event.ts, `[${level}]`, `[run ${event.runId}]`];
 
   if (event.agentId) {

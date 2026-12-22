@@ -14,7 +14,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ['tests/**/*.ts', 'spikes/**/*.ts'],
+    files: ['tests/**/*.ts', 'spikes/**/*.ts', 'scripts/**/*.ts'],
     rules: { 'no-console': 'off' },
   },
 );

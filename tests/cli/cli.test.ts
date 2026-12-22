@@ -16,10 +16,7 @@ function createTempDir(prefix: string): string {
   return dir;
 }
 
-async function runCli(
-  args: string[],
-  opts: { cwd: string; env?: Record<string, string | undefined> },
-) {
+async function runCli(args: string[], opts: { cwd: string; env?: Record<string, string | undefined> }) {
   return execa(process.execPath, [CLI_BIN, ...args], {
     cwd: opts.cwd,
     env: {
@@ -46,7 +43,11 @@ async function initTempGitRepo(dir: string): Promise<string> {
   return (await git.revParse(dir, ['HEAD'])).stdout.trim();
 }
 
-function writeSampleRun(runsDir: string, runId: string, stateOverride: Partial<RunState['session']> = {}): string {
+function writeSampleRun(
+  runsDir: string,
+  runId: string,
+  stateOverride: Partial<RunState['session']> = {},
+): string {
   const runDir = join(runsDir, runId);
   mkdirSync(runDir, { recursive: true });
 
@@ -93,7 +94,12 @@ function writeSampleRun(runsDir: string, runId: string, stateOverride: Partial<R
     agents: {
       scout: { agentId: 'scout', status: 'idle', updatedAt: '2026-12-22T01:31:00.000Z' },
       planner: { agentId: 'planner', status: 'idle', updatedAt: '2026-12-22T01:32:00.000Z' },
-      repair: { agentId: 'repair', status: 'running', currentTaskId: 't-1111111111111111', updatedAt: '2026-12-22T01:35:00.000Z' },
+      repair: {
+        agentId: 'repair',
+        status: 'running',
+        currentTaskId: 't-1111111111111111',
+        updatedAt: '2026-12-22T01:35:00.000Z',
+      },
       verifier: { agentId: 'verifier', status: 'idle', updatedAt: '2026-12-22T01:30:05.000Z' },
       reporter: { agentId: 'reporter', status: 'idle', updatedAt: '2026-12-22T01:30:05.000Z' },
     },

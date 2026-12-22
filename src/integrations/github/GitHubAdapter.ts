@@ -1,21 +1,18 @@
 import { retry } from '@octokit/plugin-retry';
 import { throttling } from '@octokit/plugin-throttling';
 import { Octokit } from '@octokit/rest';
-import {
-  err,
-  makeError,
-  ok,
-  type CheckResult,
-  type ErrorCategory,
-  type ErrorCode,
-  type GitHubRepository,
-  type ISODateTime,
-  type NightGuardError,
-  type PullRequestRecord,
-  type PullRequestRef,
-  type RepositoryContext,
-  type Result,
+import type {
+  CheckResult,
+  ErrorCode,
+  GitHubRepository,
+  ISODateTime,
+  NightGuardError,
+  PullRequestRecord,
+  PullRequestRef,
+  RepositoryContext,
+  Result,
 } from '../../contracts/index.js';
+import { fail, makeError, ok } from '../../core/errors.js';
 import { defaultRedactor, type Redactor } from '../../logging/Redactor.js';
 
 const NightGuardOctokit = Octokit.plugin(throttling, retry);
@@ -44,6 +41,8 @@ export interface GitHubAdapter {
 
 export interface GitHubAdapterOptions {
   token?: string;
+  /** API address; default `GITHUB_API_URL` (the variable GitHub Actions sets), else api.github.com. */
+  baseUrl?: string;
   owner?: string;
   repo?: string;
   octokit?: OctokitLike;
@@ -94,6 +93,7 @@ export interface OctokitLike {
           updated_at: string;
           html_url: string;
           created_at: string;
+          body?: string | null;
         }>;
       }>;
       get(params: { owner: string; repo: string; pull_number: number }): Promise<{
@@ -130,12 +130,7 @@ export interface OctokitLike {
       }): Promise<unknown>;
     };
     checks: {
-      listForRef(params: {
-        owner: string;
-        repo: string;
-        ref: string;
-        per_page?: number;
-      }): Promise<{
+      listForRef(params: { owner: string; repo: string; ref: string; per_page?: number }): Promise<{
         data: {
           check_runs: Array<{
             id: number;
@@ -222,59 +217,24 @@ export function mapGitHubError(
   const e = (error ?? {}) as HttpLikeError;
   const status = e.status ?? e.response?.status;
   const headers = e.response?.headers ?? {};
-  const rateLimitRemaining =
-    headers['x-ratelimit-remaining'] ?? headers['X-RateLimit-Remaining'];
+  const rateLimitRemaining = headers['x-ratelimit-remaining'] ?? headers['X-RateLimit-Remaining'];
   const rawMessage = e.message ?? (error instanceof Error ? error.message : String(error));
   const safeMessage = redactor.redact(rawMessage);
 
-  let code: ErrorCode = 'GITHUB_UNAVAILABLE';
-  let category: ErrorCategory = 'external_service';
-  let retryable = true;
-  let message = safeMessage;
-
-  if (status === 401) {
-    code = 'GITHUB_AUTH_FAILED';
-    category = 'auth';
-    retryable = false;
-    message = `GitHub authentication failed (401): ${safeMessage}`;
-  } else if (
-    status === 403 &&
-    (String(rateLimitRemaining) === '0' || /rate limit/i.test(safeMessage))
-  ) {
-    code = 'GITHUB_RATE_LIMITED';
-    category = 'rate_limit';
-    retryable = true;
-    message = `GitHub API rate limit exceeded (403): ${safeMessage}`;
-  } else if (status === 403) {
-    code = 'GITHUB_FORBIDDEN';
-    category = 'permission';
-    retryable = false;
-    const hintSuffix = permissionHint ? ` (ensure token has "${permissionHint}")` : '';
-    message = `GitHub API forbidden (403)${hintSuffix}: ${safeMessage}`;
-  } else if (status === 404) {
-    code = 'GITHUB_NOT_FOUND';
-    category = 'not_found';
-    retryable = false;
-    message = `GitHub resource not found (404): ${safeMessage}`;
-  } else if (status === 429) {
-    code = 'GITHUB_RATE_LIMITED';
-    category = 'rate_limit';
-    retryable = true;
-    message = `GitHub API rate limit exceeded (429): ${safeMessage}`;
-  } else {
-    code = 'GITHUB_UNAVAILABLE';
-    category = 'external_service';
-    retryable = true;
-    message = `GitHub API unavailable${status ? ` (${status})` : ''}: ${safeMessage}`;
-  }
-
-  return makeError({
-    code,
-    category,
-    message: redactor.redact(message),
-    component: 'integrations/github',
-    operation,
-    retryable,
+  const limited =
+    status === 429 ||
+    (status === 403 && (String(rateLimitRemaining) === '0' || /rate limit/i.test(safeMessage)));
+  const hint = permissionHint ? ` (ensure token has "${permissionHint}")` : '';
+  const [code, what]: [ErrorCode, string] = limited
+    ? ['GITHUB_RATE_LIMITED', `GitHub API rate limit exceeded (${status})`]
+    : status === 401
+      ? ['GITHUB_AUTH_FAILED', 'GitHub authentication failed (401)']
+      : status === 403
+        ? ['GITHUB_FORBIDDEN', `GitHub API forbidden (403)${hint}`]
+        : status === 404
+          ? ['GITHUB_NOT_FOUND', 'GitHub resource not found (404)']
+          : ['GITHUB_UNAVAILABLE', `GitHub API unavailable${status ? ` (${status})` : ''}`];
+  return makeError(code, redactor.redact(`${what}: ${safeMessage}`), 'integrations/github', operation, {
     details: {
       ...(status !== undefined ? { status } : {}),
       ...(permissionHint ? { permissionHint } : {}),
@@ -282,9 +242,13 @@ export function mapGitHubError(
   });
 }
 
-function createDefaultOctokit(token: string | undefined): OctokitLike {
+/** GitHub answers `2026-12-21T10:00:00Z`; every stored timestamp has milliseconds (matrix §6.4). */
+const iso = (value: string): ISODateTime => new Date(value).toISOString();
+
+function createDefaultOctokit(token: string | undefined, baseUrl: string | undefined): OctokitLike {
   const client = new NightGuardOctokit({
     auth: token,
+    ...(baseUrl ? { baseUrl } : {}),
     userAgent: 'nightguard-ai',
     throttle: {
       onRateLimit: (_retryAfter: number, _options: unknown, _octokit: unknown, retryCount: number) => {
@@ -321,21 +285,19 @@ export class OctokitGitHubAdapter implements GitHubAdapter {
     }
     this.owner = options.owner;
     this.repo = options.repo;
-    this.octokit = options.octokit ?? createDefaultOctokit(token);
+    this.octokit =
+      options.octokit ?? createDefaultOctokit(token, options.baseUrl ?? process.env['GITHUB_API_URL']);
   }
 
   private requireTarget(operation: string): Result<{ owner: string; repo: string }> {
     if (!this.owner || !this.repo) {
-      return err(
-        makeError({
-          code: 'GITHUB_NO_REMOTE',
-          category: 'invalid_input',
-          message:
-            'GitHub owner/repo not resolved yet. Call getRepository(ctx) or configure owner/repo first.',
-          component: 'integrations/github',
+      return fail(
+        makeError(
+          'GITHUB_NO_REMOTE',
+          'GitHub owner/repo not resolved yet. Call getRepository(ctx) or configure owner/repo first.',
+          'integrations/github',
           operation,
-          retryable: false,
-        }),
+        ),
       );
     }
     return ok({ owner: this.owner, repo: this.repo });
@@ -344,31 +306,27 @@ export class OctokitGitHubAdapter implements GitHubAdapter {
   async getRepository(ctx: RepositoryContext): Promise<Result<GitHubRepository>> {
     const origin = ctx.remotes.find((r) => r.name === 'origin') ?? ctx.remotes[0];
     if (!origin) {
-      return err(
-        makeError({
-          code: 'GITHUB_NO_REMOTE',
-          category: 'not_found',
-          message: `Repository at ${ctx.rootPath} has no Git remote configured.`,
-          component: 'integrations/github',
-          operation: 'getRepository',
-          retryable: false,
-          details: { rootPath: ctx.rootPath },
-        }),
+      return fail(
+        makeError(
+          'GITHUB_NO_REMOTE',
+          `Repository at ${ctx.rootPath} has no Git remote configured.`,
+          'integrations/github',
+          'getRepository',
+          { details: { rootPath: ctx.rootPath } },
+        ),
       );
     }
 
     const parsed = parseGitHubRemote(origin.url);
     if (!parsed) {
-      return err(
-        makeError({
-          code: 'GITHUB_NO_REMOTE',
-          category: 'invalid_input',
-          message: `Remote "${origin.name}" URL is not a recognized GitHub remote: ${this.redactor.redact(origin.url)}`,
-          component: 'integrations/github',
-          operation: 'getRepository',
-          retryable: false,
-          details: { remoteName: origin.name },
-        }),
+      return fail(
+        makeError(
+          'GITHUB_NO_REMOTE',
+          `Remote "${origin.name}" URL is not a recognized GitHub remote: ${this.redactor.redact(origin.url)}`,
+          'integrations/github',
+          'getRepository',
+          { details: { remoteName: origin.name } },
+        ),
       );
     }
 
@@ -393,7 +351,7 @@ export class OctokitGitHubAdapter implements GitHubAdapter {
       };
       return ok(ghRepo);
     } catch (e) {
-      return err(mapGitHubError(e, 'getRepository', this.redactor, 'Metadata: read'));
+      return fail(mapGitHubError(e, 'getRepository', this.redactor, 'Metadata: read'));
     }
   }
 
@@ -410,7 +368,7 @@ export class OctokitGitHubAdapter implements GitHubAdapter {
       this.lastPermissions = data.permissions;
       return ok({ push: Boolean(data.permissions?.push) });
     } catch (e) {
-      return err(mapGitHubError(e, 'checkPushPermission', this.redactor, 'Contents: read & write'));
+      return fail(mapGitHubError(e, 'checkPushPermission', this.redactor, 'Contents: read & write'));
     }
   }
 
@@ -439,10 +397,11 @@ export class OctokitGitHubAdapter implements GitHubAdapter {
         state: match.merged_at ? 'merged' : match.state === 'open' ? 'open' : 'closed',
         draft: Boolean(match.draft),
         headSha: match.head.sha,
-        updatedAt: match.updated_at,
+        updatedAt: iso(match.updated_at),
+        body: match.body ?? '', // carries the marker PrService and recovery look for
       });
     } catch (e) {
-      return err(mapGitHubError(e, 'findPullRequestByHead', this.redactor, 'Pull requests: read'));
+      return fail(mapGitHubError(e, 'findPullRequestByHead', this.redactor, 'Pull requests: read'));
     }
   }
 
@@ -467,11 +426,11 @@ export class OctokitGitHubAdapter implements GitHubAdapter {
         head: data.head.ref,
         base: data.base.ref,
         draft: Boolean(data.draft),
-        createdAt: data.created_at,
+        createdAt: iso(data.created_at),
         reused: false,
       });
     } catch (e) {
-      return err(mapGitHubError(e, 'createPullRequest', this.redactor, 'Pull requests: write'));
+      return fail(mapGitHubError(e, 'createPullRequest', this.redactor, 'Pull requests: write'));
     }
   }
 
@@ -487,16 +446,14 @@ export class OctokitGitHubAdapter implements GitHubAdapter {
       });
 
       if (!pr.head.ref.startsWith('nightguard/')) {
-        return err(
-          makeError({
-            code: 'GITHUB_FORBIDDEN',
-            category: 'safety',
-            message: `Refusing to close PR #${number}: head branch "${pr.head.ref}" does not start with "nightguard/".`,
-            component: 'integrations/github',
-            operation: 'closePullRequest',
-            retryable: false,
-            details: { number, head: pr.head.ref },
-          }),
+        return fail(
+          makeError(
+            'GITHUB_FORBIDDEN',
+            `Refusing to close PR #${number}: head branch "${pr.head.ref}" does not start with "nightguard/".`,
+            'integrations/github',
+            'closePullRequest',
+            { details: { number, head: pr.head.ref } },
+          ),
         );
       }
 
@@ -509,7 +466,7 @@ export class OctokitGitHubAdapter implements GitHubAdapter {
 
       return ok(undefined);
     } catch (e) {
-      return err(mapGitHubError(e, 'closePullRequest', this.redactor, 'Pull requests: write'));
+      return fail(mapGitHubError(e, 'closePullRequest', this.redactor, 'Pull requests: write'));
     }
   }
 
@@ -541,13 +498,13 @@ export class OctokitGitHubAdapter implements GitHubAdapter {
           state: pr.merged_at ? 'merged' : pr.state === 'open' ? 'open' : 'closed',
           draft: Boolean(pr.draft),
           headSha: pr.head.sha,
-          updatedAt: pr.updated_at,
+          updatedAt: iso(pr.updated_at),
         }))
         .filter((pr) => (sinceMs !== undefined ? Date.parse(pr.updatedAt) >= sinceMs : true));
 
       return ok(records);
     } catch (e) {
-      return err(mapGitHubError(e, 'listPullRequests', this.redactor, 'Pull requests: read'));
+      return fail(mapGitHubError(e, 'listPullRequests', this.redactor, 'Pull requests: read'));
     }
   }
 
@@ -572,7 +529,7 @@ export class OctokitGitHubAdapter implements GitHubAdapter {
 
       return ok(results);
     } catch (e) {
-      return err(mapGitHubError(e, 'getChecks', this.redactor, 'Checks: read'));
+      return fail(mapGitHubError(e, 'getChecks', this.redactor, 'Checks: read'));
     }
   }
 
@@ -587,10 +544,11 @@ export class OctokitGitHubAdapter implements GitHubAdapter {
         job_id: jobId,
       });
 
-      const text = typeof data === 'string' ? data : Buffer.isBuffer(data) ? data.toString('utf8') : String(data ?? '');
+      const text =
+        typeof data === 'string' ? data : Buffer.isBuffer(data) ? data.toString('utf8') : String(data ?? '');
       return ok(this.redactor.redact(text));
     } catch (e) {
-      return err(mapGitHubError(e, 'getJobLog', this.redactor, 'Actions: read'));
+      return fail(mapGitHubError(e, 'getJobLog', this.redactor, 'Actions: read'));
     }
   }
 }

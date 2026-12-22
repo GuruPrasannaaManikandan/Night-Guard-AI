@@ -2,14 +2,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  err,
-  makeError,
-  ok,
-  type CheckResult,
-  type FailureAnalysis,
-  type PullRequestRecord,
-} from '../../src/contracts/index.js';
+import type { CheckResult, FailureAnalysis, PullRequestRecord } from '../../src/contracts/index.js';
+import { fail, makeError, ok } from '../../src/core/errors.js';
 import type { GitHubAdapter } from '../../src/integrations/github/GitHubAdapter.js';
 import { Diagnoser } from '../../src/pr-monitoring/Diagnoser.js';
 import { FailureAnalyzer } from '../../src/pr-monitoring/FailureAnalyzer.js';
@@ -50,9 +44,24 @@ describe('F16-F19, F23 — PR Monitoring, Failure Analysis, Diagnosis & Summary'
     const dir = createTempDir('ng-pr-mon-');
     const snapshotPath = join(dir, 'pr-snapshot.json');
 
-    const pr1Open = makePr({ number: 5, headSha: 'sha1', updatedAt: '2026-12-22T01:00:00.000Z', state: 'open' });
-    const pr1Pushed = makePr({ number: 5, headSha: 'sha2', updatedAt: '2026-12-22T01:05:00.000Z', state: 'open' });
-    const pr1Closed = makePr({ number: 5, headSha: 'sha2', updatedAt: '2026-12-22T01:10:00.000Z', state: 'closed' });
+    const pr1Open = makePr({
+      number: 5,
+      headSha: 'sha1',
+      updatedAt: '2026-12-22T01:00:00.000Z',
+      state: 'open',
+    });
+    const pr1Pushed = makePr({
+      number: 5,
+      headSha: 'sha2',
+      updatedAt: '2026-12-22T01:05:00.000Z',
+      state: 'open',
+    });
+    const pr1Closed = makePr({
+      number: 5,
+      headSha: 'sha2',
+      updatedAt: '2026-12-22T01:10:00.000Z',
+      state: 'closed',
+    });
 
     const listPullRequests = vi
       .fn()
@@ -60,19 +69,13 @@ describe('F16-F19, F23 — PR Monitoring, Failure Analysis, Diagnosis & Summary'
       .mockResolvedValueOnce(ok([pr1Pushed]))
       .mockResolvedValueOnce(ok([pr1Closed]))
       .mockResolvedValueOnce(
-        err(
-          makeError({
-            code: 'GITHUB_UNAVAILABLE',
-            category: 'external_service',
-            message: '502 Bad Gateway',
-            component: 'integrations/github',
-            operation: 'listPullRequests',
-            retryable: true,
-          }),
-        ),
+        fail(makeError('GITHUB_UNAVAILABLE', '502 Bad Gateway', 'integrations/github', 'listPullRequests')),
       );
 
-    const fakeGh = { listPullRequests, getChecks: vi.fn().mockResolvedValue(ok([])) } as unknown as GitHubAdapter;
+    const fakeGh = {
+      listPullRequests,
+      getChecks: vi.fn().mockResolvedValue(ok([])),
+    } as unknown as GitHubAdapter;
     const monitor = new PrMonitor(fakeGh);
 
     const p1 = await monitor.poll('acme/demo', { snapshotPath });
@@ -120,18 +123,11 @@ describe('F16-F19, F23 — PR Monitoring, Failure Analysis, Diagnosis & Summary'
     expect(analysis.logExcerpt).toContain('NIGHTGUARD_MARKER_FAILURE');
 
     const failGh = {
-      getJobLog: vi.fn().mockResolvedValue(
-        err(
-          makeError({
-            code: 'GITHUB_FORBIDDEN',
-            category: 'permission',
-            message: 'Missing Actions: read',
-            component: 'integrations/github',
-            operation: 'getJobLog',
-            retryable: false,
-          }),
+      getJobLog: vi
+        .fn()
+        .mockResolvedValue(
+          fail(makeError('GITHUB_FORBIDDEN', 'Missing Actions: read', 'integrations/github', 'getJobLog')),
         ),
-      ),
     } as unknown as GitHubAdapter;
 
     const failAnalyzer = new FailureAnalyzer(failGh);

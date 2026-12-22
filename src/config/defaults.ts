@@ -7,11 +7,7 @@ export const DEFAULT_EXCLUDES: readonly string[] = [
   '.nightguard',
 ];
 
-export const DEFAULT_PROTECTED_PATHS: readonly string[] = [
-  '.github/**',
-  '**/*.lock',
-  '**/.env*',
-];
+export const DEFAULT_PROTECTED_PATHS: readonly string[] = ['.github/**', '**/*.lock', '**/.env*'];
 
 export const DEFAULT_CONFIG = {
   repository: {
@@ -54,8 +50,6 @@ export const DEFAULT_CONFIG = {
     extraArgs: [] as string[],
   },
   verification: {
-    buildCommand: 'npm run build',
-    testCommand: 'npm test',
     regression: true,
     commandTimeoutSec: 600,
     qualityGateTimeoutSec: 900,

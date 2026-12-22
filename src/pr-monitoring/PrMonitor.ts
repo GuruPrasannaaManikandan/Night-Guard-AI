@@ -1,17 +1,15 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import {
-  err,
-  makeError,
-  ok,
-  type EventBus,
-  type ISODateTime,
-  type PrChangeEvent,
-  type PrSnapshot,
-  type PullRequestRecord,
-  type Result,
-  type RunId,
+import type {
+  EventBus,
+  ISODateTime,
+  PrChangeEvent,
+  PrSnapshot,
+  PullRequestRecord,
+  Result,
+  RunId,
 } from '../contracts/index.js';
+import { fail, makeError, ok } from '../core/errors.js';
 import type { GitHubAdapter } from '../integrations/github/GitHubAdapter.js';
 
 export interface PrPollOptions {
@@ -58,11 +56,7 @@ export function diffPrSnapshots(
         previous: prev,
         detectedAt,
       });
-    } else if (
-      prev.updatedAt !== pr.updatedAt ||
-      prev.headSha !== pr.headSha ||
-      prev.state !== pr.state
-    ) {
+    } else if (prev.updatedAt !== pr.updatedAt || prev.headSha !== pr.headSha || prev.state !== pr.state) {
       events.push({
         type: 'updated',
         prNumber: pr.number,
@@ -103,16 +97,14 @@ export class PrMonitor {
       const mapped =
         listRes.error.code === 'GITHUB_UNAVAILABLE'
           ? listRes.error
-          : makeError({
-              ...listRes.error,
-              code: 'GITHUB_UNAVAILABLE',
-              retryable: true,
-              details: {
-                ...(listRes.error.details ?? {}),
-                originalCode: listRes.error.code,
-              },
-            });
-      return err(mapped);
+          : makeError(
+              'GITHUB_UNAVAILABLE',
+              listRes.error.message,
+              listRes.error.component,
+              listRes.error.operation,
+              { details: { ...listRes.error.details, originalCode: listRes.error.code } },
+            );
+      return fail(mapped);
     }
 
     const pullRequests: PullRequestRecord[] = [];

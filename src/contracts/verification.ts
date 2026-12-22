@@ -107,6 +107,8 @@ export interface PullRequestRecord {
   draft: boolean;
   headSha: string;
   updatedAt: ISODateTime;
+  /** The description, when the adapter read it: it carries NightGuard's marker (doc 03 §2.5). */
+  body?: string;
   checks?: CheckResult[];
 }
 export interface CheckResult {

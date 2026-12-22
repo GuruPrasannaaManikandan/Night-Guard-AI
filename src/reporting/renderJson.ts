@@ -1,17 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import Ajv2020 from 'ajv';
+import Ajv from 'ajv';
 import addFormats from 'ajv-formats';
-import { zodToJsonSchema } from 'zod-to-json-schema';
-import {
-  err,
-  makeError,
-  MorningReportSchema,
-  ok,
-  type MorningReport,
-  type Result,
-} from '../contracts/index.js';
+import { z } from 'zod';
+import { MorningReportSchema, type MorningReport, type Result } from '../contracts/index.js';
+import { fail, makeError, ok } from '../core/errors.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -22,23 +16,22 @@ export function resolveMorningReportSchemaPath(customPath?: string): string {
   return resolve(__dirname, '..', '..', 'schemas', 'morning-report.schema.json');
 }
 
+/** Draft 7, which ajv validates by default. Source of schemas/morning-report.schema.json. */
+export function morningReportJsonSchema(): Record<string, unknown> {
+  return z.toJSONSchema(MorningReportSchema, { target: 'draft-7' }) as Record<string, unknown>;
+}
+
 export function loadMorningReportJsonSchema(customPath?: string): Record<string, unknown> {
   const schemaPath = resolveMorningReportSchemaPath(customPath);
   if (existsSync(schemaPath)) {
     return JSON.parse(readFileSync(schemaPath, 'utf8')) as Record<string, unknown>;
   }
-  return zodToJsonSchema(MorningReportSchema, {
-    name: 'MorningReport',
-    $refStrategy: 'none',
-  }) as Record<string, unknown>;
+  return morningReportJsonSchema();
 }
 
-export function validateMorningReportJson(
-  report: unknown,
-  schemaPath?: string,
-): Result<MorningReport> {
+export function validateMorningReportJson(report: unknown, schemaPath?: string): Result<MorningReport> {
   const schema = loadMorningReportJsonSchema(schemaPath);
-  const ajv = new Ajv2020.default({ allErrors: true, strict: false });
+  const ajv = new Ajv.default({ allErrors: true, strict: false });
   addFormats.default(ajv);
 
   const validate = ajv.compile(schema);
@@ -47,16 +40,14 @@ export function validateMorningReportJson(
     const errors = (validate.errors ?? []).map(
       (e) => `${e.instancePath || '<root>'}: ${e.message ?? 'schema mismatch'}`,
     );
-    return err(
-      makeError({
-        code: 'REPORT_SCHEMA_INVALID',
-        category: 'internal',
-        message: `MorningReport failed JSON Schema validation: ${errors.join('; ')}`,
-        component: 'reporting/renderJson',
-        operation: 'validateMorningReportJson',
-        retryable: false,
-        details: { errors },
-      }),
+    return fail(
+      makeError(
+        'REPORT_SCHEMA_INVALID',
+        `MorningReport failed JSON Schema validation: ${errors.join('; ')}`,
+        'reporting/renderJson',
+        'validateMorningReportJson',
+        { details: { errors } },
+      ),
     );
   }
 

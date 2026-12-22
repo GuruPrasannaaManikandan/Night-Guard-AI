@@ -1,12 +1,5 @@
-import {
-  DiagnosisSchema,
-  err,
-  makeError,
-  ok,
-  type Diagnosis,
-  type FailureAnalysis,
-  type Result,
-} from '../contracts/index.js';
+import { DiagnosisSchema, type Diagnosis, type FailureAnalysis, type Result } from '../contracts/index.js';
+import { fail, makeError, ok } from '../core/errors.js';
 import { defaultRedactor, type Redactor } from '../logging/Redactor.js';
 
 export interface ExtractedErrorLine {
@@ -63,15 +56,13 @@ export function validateDiagnosis(diagnosis: unknown): Result<Diagnosis> {
     const details = parsed.error.issues
       .map((i) => `${i.path.join('.') || '<root>'}: ${i.message}`)
       .join('; ');
-    return err(
-      makeError({
-        code: 'AGENT_MESSAGE_INVALID',
-        category: 'invalid_input',
-        message: `Invalid diagnosis output: ${details}`,
-        component: 'pr-monitoring/Diagnoser',
-        operation: 'validateDiagnosis',
-        retryable: false,
-      }),
+    return fail(
+      makeError(
+        'AGENT_MESSAGE_INVALID',
+        `Invalid diagnosis output: ${details}`,
+        'pr-monitoring/Diagnoser',
+        'validateDiagnosis',
+      ),
     );
   }
   return ok(parsed.data);
@@ -104,15 +95,13 @@ export class Diagnoser {
         const redactedCandidate = this.redactor.redactObject(candidate);
         return validateDiagnosis(redactedCandidate);
       } catch (e) {
-        return err(
-          makeError({
-            code: 'AGENT_RUN_FAILED',
-            category: 'external_service',
-            message: `Diagnosis LLM failed: ${this.redactor.redact(e instanceof Error ? e.message : String(e))}`,
-            component: 'pr-monitoring/Diagnoser',
-            operation: 'diagnose',
-            retryable: true,
-          }),
+        return fail(
+          makeError(
+            'AGENT_RUN_FAILED',
+            `Diagnosis LLM failed: ${this.redactor.redact(e instanceof Error ? e.message : String(e))}`,
+            'pr-monitoring/Diagnoser',
+            'diagnose',
+          ),
         );
       }
     }

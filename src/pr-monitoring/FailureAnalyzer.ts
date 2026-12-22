@@ -51,10 +51,7 @@ export class FailureAnalyzer {
     this.redactor = redactor;
   }
 
-  async analyze(
-    check: CheckResult,
-    context: { sha: string; prNumber?: number },
-  ): Promise<FailureAnalysis> {
+  async analyze(check: CheckResult, context: { sha: string; prNumber?: number }): Promise<FailureAnalysis> {
     const logRes = await this.github.getJobLog(check.checkRunId);
     if (!logRes.ok) {
       return {

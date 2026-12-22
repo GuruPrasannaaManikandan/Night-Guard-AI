@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { compareReportWithRunDir } from '../../scripts/compare-report.js';
 import {
-  ALL_TASK_STATES,
+  TASK_STATES,
   STATE_SCHEMA_VERSION,
   type AttemptRecord,
   type ExecutionEvent,
@@ -58,7 +58,7 @@ function createFixtureRunDir(): { runsDir: string; runId: string; runDir: string
   const runsDir = createTempDir('ng-rep-runs-');
   const runId = 'ng-20261222-013005-a1b2c3';
   const runDir = join(runsDir, runId);
-  mkdirSync(join(runDir, 'stage-outputs'), { recursive: true });
+  mkdirSync(join(runDir, 'verification', 'x-t-0000000000000001-1-verify'), { recursive: true });
 
   const state: RunState = {
     schemaVersion: STATE_SCHEMA_VERSION,
@@ -86,11 +86,11 @@ function createFixtureRunDir(): { runsDir: string; runId: string; runDir: string
         runId,
         kind: 'tech_debt',
         state: 'completed',
-        taskIds: ['t-0001', 't-0002', 't-0003', 't-0004'],
+        taskIds: ['t-0000000000000001', 't-0000000000000002', 't-0000000000000003', 't-0000000000000004'],
       },
     ],
     tasks: {
-      't-0001': makeTask('t-0001', 'accepted', {
+      't-0000000000000001': makeTask('t-0000000000000001', 'accepted', {
         title: 'Clean unused variable',
         pullRequest: {
           number: 11,
@@ -102,15 +102,15 @@ function createFixtureRunDir(): { runsDir: string; runId: string; runDir: string
           reused: false,
         },
       }),
-      't-0002': makeTask('t-0002', 'rejected', {
+      't-0000000000000002': makeTask('t-0000000000000002', 'rejected', {
         title: 'Unsafe <script>alert("xss")</script> message',
         stateReason: 'quality_gate_failed',
       }),
-      't-0003': makeTask('t-0003', 'failed', {
+      't-0000000000000003': makeTask('t-0000000000000003', 'failed', {
         title: 'Fix complex loop',
         stateReason: 'retries_exhausted',
       }),
-      't-0004': makeTask('t-0004', 'awaiting_human_review', {
+      't-0000000000000004': makeTask('t-0000000000000004', 'awaiting_human_review', {
         title: 'Security hotspot',
         stateReason: 'high_risk_issue',
       }),
@@ -122,8 +122,13 @@ function createFixtureRunDir(): { runsDir: string; runId: string; runDir: string
       verifier: { agentId: 'verifier', status: 'idle', updatedAt: '2026-12-22T01:55:00.000Z' },
       reporter: { agentId: 'reporter', status: 'completed', updatedAt: '2026-12-22T02:00:00.000Z' },
     },
-    plans: { 'p-t-0001': {} as never, 'p-t-0002': {} as never },
-    issues: { 'sonar:t-0001': {} as never, 'sonar:t-0002': {} as never, 'sonar:t-0003': {} as never },
+    plans: { 'p-t-0000000000000001': {} as never, 'p-t-0000000000000002': {} as never },
+    issues: {
+      'sonar:t-0000000000000001': {} as never,
+      'sonar:t-0000000000000002': {} as never,
+      'sonar:t-0000000000000003': {} as never,
+    },
+    discoveries: {},
     lastCheckpointSeq: 3,
     updatedAt: '2026-12-22T02:00:05.000Z',
   };
@@ -133,11 +138,11 @@ function createFixtureRunDir(): { runsDir: string; runId: string; runDir: string
   const history: AttemptRecord[] = [
     {
       runId,
-      taskId: 't-0001',
-      issueId: 'sonar:t-0001',
+      taskId: 't-0000000000000001',
+      issueId: 'sonar:t-0000000000000001',
       attempt: 1,
       stage: 'repair',
-      executionId: 'x-t-0001-1-repair',
+      executionId: 'x-t-0000000000000001-1-repair',
       status: 'succeeded',
       startedAt: '2026-12-22T01:35:00.000Z',
       endedAt: '2026-12-22T01:38:00.000Z',
@@ -145,11 +150,11 @@ function createFixtureRunDir(): { runsDir: string; runId: string; runDir: string
     },
     {
       runId,
-      taskId: 't-0002',
-      issueId: 'sonar:t-0002',
+      taskId: 't-0000000000000002',
+      issueId: 'sonar:t-0000000000000002',
       attempt: 1,
       stage: 'repair',
-      executionId: 'x-t-0002-1-repair',
+      executionId: 'x-t-0000000000000002-1-repair',
       status: 'rejected',
       startedAt: '2026-12-22T01:40:00.000Z',
       endedAt: '2026-12-22T01:42:00.000Z',
@@ -169,7 +174,7 @@ function createFixtureRunDir(): { runsDir: string; runId: string; runDir: string
       ts: '2026-12-22T01:35:00.000Z',
       runId,
       type: 'task.assigned',
-      taskId: 't-0001',
+      taskId: 't-0000000000000001',
       agentId: 'repair',
       status: 'started',
       data: { stage: 'repair' },
@@ -180,27 +185,23 @@ function createFixtureRunDir(): { runsDir: string; runId: string; runDir: string
       ts: '2026-12-22T01:46:00.000Z',
       runId,
       type: 'agent.failed',
-      taskId: 't-0003',
+      taskId: 't-0000000000000003',
       agentId: 'repair',
       status: 'failed',
       data: { reason: 'Tirion timed out' },
     },
   ];
-  writeFileSync(
-    join(runDir, 'events.jsonl'),
-    `${events.map((e) => JSON.stringify(e)).join('\n')}\n`,
-    'utf8',
-  );
+  writeFileSync(join(runDir, 'events.jsonl'), `${events.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
 
   const ver: VerificationResult = {
-    taskId: 't-0001',
-    executionId: 'x-t-0001-1-verify',
+    taskId: 't-0000000000000001',
+    executionId: 'x-t-0000000000000001-1-verify',
     revision: 'deadbeef+diff',
     decision: 'accepted',
     reasons: [],
     decidedAt: '2026-12-22T01:44:00.000Z',
     evidence: {
-      taskId: 't-0001',
+      taskId: 't-0000000000000001',
       revision: 'deadbeef+diff',
       requirements: {
         build: 'required',
@@ -218,13 +219,34 @@ function createFixtureRunDir(): { runsDir: string; runId: string; runDir: string
       },
       build: { status: 'passed', revision: 'deadbeef+diff' },
       tests: { status: 'passed', revision: 'deadbeef+diff' },
-      regression: { status: 'passed', baselineAvailable: true, newFailures: [], fixed: [], revision: 'deadbeef+diff' },
+      regression: {
+        status: 'passed',
+        baselineAvailable: true,
+        newFailures: [],
+        fixed: [],
+        revision: 'deadbeef+diff',
+      },
       analysis: { status: 'success', projectKey: 'demo', revision: 'deadbeef+diff' },
-      qualityGate: { status: 'passed', sonarStatus: 'OK', conditions: [], retrievedAt: '2026-12-22T01:44:00.000Z' },
-      issueResolution: { issueId: 'sonar:t-0001', taskId: 't-0001', revision: 'deadbeef+diff', resolved: 'yes', evidence: 'absent' },
+      qualityGate: {
+        status: 'passed',
+        sonarStatus: 'OK',
+        conditions: [],
+        retrievedAt: '2026-12-22T01:44:00.000Z',
+      },
+      issueResolution: {
+        issueId: 'sonar:t-0000000000000001',
+        taskId: 't-0000000000000001',
+        revision: 'deadbeef+diff',
+        resolved: 'yes',
+        evidence: 'absent',
+      },
     },
   };
-  writeFileSync(join(runDir, 'stage-outputs', 'x-t-0001-1-verify.json'), JSON.stringify(ver, null, 2), 'utf8');
+  writeFileSync(
+    join(runDir, 'verification', 'x-t-0000000000000001-1-verify', 'result.json'),
+    JSON.stringify(ver, null, 2),
+    'utf8',
+  );
 
   return { runsDir, runId, runDir };
 }
@@ -232,14 +254,14 @@ function createFixtureRunDir(): { runsDir: string; runId: string; runDir: string
 describe('F83-F87 & X-12 — TaskSummary, ReportBuilder, Renderers, and compare-report', () => {
   it('F83: TaskSummary counts are disjoint and sum to total tasks', () => {
     const tasks: Record<string, Task> = {};
-    for (const [idx, state] of ALL_TASK_STATES.entries()) {
+    for (const [idx, state] of TASK_STATES.entries()) {
       tasks[`t-${idx}`] = makeTask(`t-${idx}`, state);
     }
     const summary = computeTaskSummary({ tasks });
-    expect(summary.total).toBe(ALL_TASK_STATES.length);
+    expect(summary.total).toBe(TASK_STATES.length);
     const sum = Object.values(summary.byState).reduce((a, b) => a + b, 0);
     expect(sum).toBe(summary.total);
-    for (const state of ALL_TASK_STATES) {
+    for (const state of TASK_STATES) {
       expect(summary.byState[state]).toBe(1);
     }
   });
@@ -299,7 +321,10 @@ describe('F83-F87 & X-12 — TaskSummary, ReportBuilder, Renderers, and compare-
 
     // Invalid report aborts JSON write with REPORT_SCHEMA_INVALID
     const badReport = { ...report, reportVersion: 999 } as unknown as MorningReport;
-    const badRender = await renderer.render(badReport, { format: 'json', outDir: createTempDir('ng-bad-json-') });
+    const badRender = await renderer.render(badReport, {
+      format: 'json',
+      outDir: createTempDir('ng-bad-json-'),
+    });
     expect(badRender.ok).toBe(false);
     if (!badRender.ok) {
       expect(badRender.error.code).toBe('REPORT_SCHEMA_INVALID');
@@ -370,5 +395,51 @@ describe('F83-F87 & X-12 — TaskSummary, ReportBuilder, Renderers, and compare-
     expect(html).not.toContain('<script>');
     expect(html).not.toContain('<img src=x');
     expect(html).toContain('&lt;script&gt;evil()&lt;/script&gt;');
+  });
+
+  it('reads what the other modules really write: stages, recoveries, narrative, side workflows', async () => {
+    const { runsDir, runId, runDir } = createFixtureRunDir();
+    const [first] = readFileSync(join(runDir, 'history.jsonl'), 'utf8').split('\n');
+    const repair = JSON.parse(first as string) as AttemptRecord;
+    // the engine appends a record for the repair and one for the verification of the same attempt
+    writeFileSync(
+      join(runDir, 'history.jsonl'),
+      [repair, { ...repair, stage: 'verify', status: 'accepted' }].map((r) => JSON.stringify(r)).join('\n'),
+    );
+    mkdirSync(join(runDir, 'recovery'));
+    const recovery = {
+      runId,
+      recoveredAt: '2026-12-22T02:00:00.000Z',
+      fromCheckpointSeq: 3,
+      completed: ['t-0000000000000001'],
+      toResume: [{ taskId: 't-0000000000000002', action: 'restart_stage' }],
+      needsHuman: [],
+      outcome: 'recovered',
+    };
+    for (const name of ['2026-12-22T02-00-00-000Z.json', 'last-applied.json'])
+      writeFileSync(join(runDir, 'recovery', name), JSON.stringify(recovery));
+    writeFileSync(
+      join(runDir, 'flaky-tests.json'),
+      JSON.stringify([{ testId: 's::t', passes: 3, failures: 3, total: 6, verdict: 'flaky' }]),
+    );
+
+    const built = await new ReportBuilder({ runsDir }).build(runId);
+    if (!built.ok) throw new Error(built.error.message);
+    expect(built.value.summary.repairAttempts).toBe(1);
+    expect(built.value.tasks.find((t) => t.taskId === repair.taskId)?.attempts).toBe(1);
+    expect(built.value.recoveries).toEqual([recovery]);
+    expect(built.value.sections).toMatchObject({ flaky_tests: 'available', dependencies: 'not_configured' });
+
+    // the reporter agent's paragraph survives a report that is generated again without the agent
+    const renderer = new ReportRenderer({ runsDir, model: 'openai:x' });
+    expect((await renderer.renderAll(built.value, 'A quiet night.')).ok).toBe(true);
+    const again = await new ReportBuilder({ runsDir }).build(runId);
+    if (!again.ok) throw new Error(again.error.message);
+    expect(again.value.narrative).toMatchObject({ text: 'A quiet night.', model: 'openai:x' });
+    expect((await renderer.renderAll(again.value)).ok).toBe(true);
+    expect(readFileSync(join(runDir, 'report.md'), 'utf8')).toContain('A quiet night.');
+    expect(readFileSync(join(runDir, 'report.md'), 'utf8')).toContain('s::t');
+    expect(readFileSync(join(runDir, 'report.html'), 'utf8')).toContain('s::t');
+    expect(compareReportWithRunDir(runDir).mismatches).toEqual([]);
   });
 });

@@ -1,4 +1,5 @@
 import type { DataStatus, MorningReport } from '../contracts/index.js';
+import { dependencyOverview } from './dependencyOverview.js';
 
 export function escapeHtml(value: unknown): string {
   const str = String(value ?? '');
@@ -55,6 +56,56 @@ function unavailableBanner(status: DataStatus | undefined, label: string): strin
         ? 'Not configured'
         : 'Unavailable — data not recorded or could not be retrieved';
   return `<p class="unavailable"><strong>${escapeHtml(label)}:</strong> Unavailable — ${escapeHtml(reason)} (${chip(s)})</p>`;
+}
+
+/** P1 workflows: only when they ran. */
+function sideWorkflows(report: MorningReport): string {
+  const list = (items: string[], none: string) =>
+    items.length ? `<ul>${items.map((x) => `<li>${x}</li>`).join('')}</ul>` : `<p class="muted">${none}</p>`;
+  const section = (title: string, body: string) => `<section><h2>${title}</h2>${body}</section>`;
+  const out: string[] = [];
+  if (report.prSummaries)
+    out.push(
+      section(
+        'Monitored Pull Requests',
+        list(
+          report.prSummaries.map(
+            (p) =>
+              `#${escapeHtml(p.pr.number)} ${escapeHtml(p.pr.title)} ${chip(p.outcome)} ${escapeHtml([...p.unresolved, p.diagnosis?.observedError ?? ''].filter(Boolean).join('; '))}`,
+          ),
+          'No pull requests.',
+        ),
+      ),
+    );
+  if (report.dependencies) {
+    const d = dependencyOverview(report.dependencies);
+    const items = [
+      ...d.risks.map(
+        (r) =>
+          `<strong>${escapeHtml(r.severity)}</strong> ${escapeHtml(r.package)}: ${escapeHtml(r.title ?? r.advisoryId)}`,
+      ),
+      ...d.outdated.map(
+        (o) => `${escapeHtml(o.name)}: ${escapeHtml(o.from ?? 'not installed')} → ${escapeHtml(o.to)}`,
+      ),
+    ];
+    out.push(
+      section(`Dependencies (${d.detected})`, list(items, 'Nothing outdated or vulnerable was found.')),
+    );
+  }
+  if (report.flakyTests)
+    out.push(
+      section(
+        'Flaky Tests',
+        list(
+          report.flakyTests.map(
+            (t) =>
+              `<code>${escapeHtml(t.testId)}</code> ${chip(t.verdict)} ${t.passes} passed, ${t.failures} failed of ${t.total}`,
+          ),
+          'No failing test was found.',
+        ),
+      ),
+    );
+  return out.join('\n');
 }
 
 export function renderHtml(report: MorningReport): string {
@@ -220,13 +271,14 @@ ${
     pendingTasks.length === 0
       ? `<p class="muted">No pending or interrupted tasks remaining.</p>`
       : `<ul>${pendingTasks
-          .map((t) => `<li><code>${escapeHtml(t.taskId)}</code> ${chip(t.state)} — ${escapeHtml(t.title)}</li>`)
+          .map(
+            (t) => `<li><code>${escapeHtml(t.taskId)}</code> ${chip(t.state)} — ${escapeHtml(t.title)}</li>`,
+          )
           .join('\n')}</ul>`;
 
   const dataAvailabilityRows = Object.entries(report.sections)
     .map(
-      ([section, status]) =>
-        `<tr><td><code>${escapeHtml(section)}</code></td><td>${chip(status)}</td></tr>`,
+      ([section, status]) => `<tr><td><code>${escapeHtml(section)}</code></td><td>${chip(status)}</td></tr>`,
     )
     .join('\n');
 
@@ -402,6 +454,8 @@ ${
           : ''
       }
     </section>
+
+    ${sideWorkflows(report)}
 
     <section>
       <h2>Verification</h2>

@@ -1,17 +1,11 @@
 import { join, resolve } from 'node:path';
 import { execa } from 'execa';
-import { ReportBuilder } from '../../reporting/ReportBuilder.js';
 import { ReportRenderer, type ReportFormat } from '../../reporting/ReportRenderer.js';
-import { defaultCliIo, type CliDeps } from '../deps.js';
-import {
-  EXIT_FAILED,
-  EXIT_NOT_FOUND,
-  EXIT_OK,
-  EXIT_STATE_CORRUPT,
-  EXIT_USAGE,
-  type ExitCode,
-} from '../exitCodes.js';
-import { resolveRunId, resolveRunsDir } from '../runLocator.js';
+import { type CliDeps } from '../deps.js';
+import { EXIT_FAILED, EXIT_NOT_FOUND, EXIT_OK, EXIT_USAGE, type ExitCode } from '../exitCodes.js';
+import { openTarget, reportBuilderFor } from '../compose.js';
+import { resolveRunId } from '../runLocator.js';
+import { commandEnv, loadConfig, reportFailure, runsDirOf } from '../shared.js';
 
 export interface ReportCommandOptions {
   runId?: string;
@@ -20,6 +14,7 @@ export interface ReportCommandOptions {
   open?: boolean;
   json?: boolean;
   runsDir?: string;
+  configPath?: string;
 }
 
 const VALID_FORMATS = new Set<ReportFormat>(['md', 'json', 'html', 'all']);
@@ -34,14 +29,10 @@ async function openFileInDefaultApp(filePath: string): Promise<void> {
   }
 }
 
-export async function runReportCommand(
-  options: ReportCommandOptions,
-  deps: CliDeps = {},
-): Promise<ExitCode> {
-  const cwd = deps.cwd ?? process.cwd();
-  const env = deps.env ?? process.env;
-  const io = deps.io ?? defaultCliIo;
-  const runsDir = resolveRunsDir(cwd, options.runsDir, env['NIGHTGUARD_RUNS_DIR']);
+export async function runReportCommand(options: ReportCommandOptions, deps: CliDeps = {}): Promise<ExitCode> {
+  const c = commandEnv(deps);
+  const { cwd, env, io } = c;
+  const runsDir = runsDirOf(c, options);
 
   const formatRaw = (options.format ?? 'all').toLowerCase() as ReportFormat;
   if (!VALID_FORMATS.has(formatRaw)) {
@@ -60,26 +51,20 @@ export async function runReportCommand(
   }
 
   const runId = runIdRes.value;
-  const builder = new ReportBuilder({
+  // Names the repository when it can still be found; the numbers come from the run's own files.
+  const config = loadConfig(c, options);
+  const target = config.ok
+    ? await openTarget({ config: config.value, cwd, env, needGitHub: false }, deps)
+    : undefined;
+  const buildRes = await reportBuilderFor({
     runsDir,
-    getQualityGate: deps.sonarClient
-      ? (branch) => deps.sonarClient!.getQualityGate({ branch })
-      : undefined,
-  });
-
-  const buildRes = await builder.build(runId);
-  if (!buildRes.ok) {
-    if (options.json) {
-      io.stdout(JSON.stringify({ ok: false, error: buildRes.error }));
-    } else {
-      io.stderr(`[${buildRes.error.code}] ${buildRes.error.message}`);
-    }
-    if (buildRes.error.code === 'RUN_NOT_FOUND') return EXIT_NOT_FOUND;
-    if (buildRes.error.code === 'STATE_CORRUPT' || buildRes.error.code === 'STATE_INCOMPATIBLE') {
-      return EXIT_STATE_CORRUPT;
-    }
-    return EXIT_FAILED;
-  }
+    env,
+    ...(config.ok ? { config: config.value } : {}),
+    ...(target?.ok
+      ? { repository: target.value.repository, defaultBranch: target.value.branches.defaultBranch }
+      : {}),
+  }).build(runId);
+  if (!buildRes.ok) return reportFailure(io, buildRes.error, options.json);
 
   const outDir = options.out ? resolve(cwd, options.out) : join(runsDir, runId);
   const renderer = new ReportRenderer();

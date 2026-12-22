@@ -7,8 +7,10 @@ import type { RecoveryRecord } from './persistence.js';
 import type { TaskState } from './tasks.js';
 import type {
   AnalysisResult,
+  CheckResult,
   CheckStatus,
   IssueResolutionCheck,
+  PullRequestRecord,
   PullRequestRef,
   QualityGateResult,
 } from './verification.js';
@@ -23,6 +25,60 @@ export type Outcome =
   | 'not_attempted'
   | 'unavailable'
   | 'pending';
+
+/** F83. The categories are the task states, so they never overlap. */
+export interface TaskSummary {
+  total: number;
+  byState: Record<TaskState, number>;
+}
+
+/** F26. `flaky` needs both passes and failures in at least `flaky.minRuns` runs. */
+export interface FlakyTestVerdict {
+  testId: string;
+  passes: number;
+  failures: number;
+  total: number;
+  verdict: 'stable_pass' | 'stable_fail' | 'flaky' | 'insufficient_evidence';
+}
+
+// ---- F16–F19, F23 (P1, C26)
+export interface PrChangeEvent {
+  type: 'opened' | 'updated' | 'closed';
+  prNumber: number;
+  pr: PullRequestRecord;
+  previous?: PullRequestRecord;
+  detectedAt: ISODateTime;
+}
+export interface PrSnapshot {
+  capturedAt: ISODateTime;
+  repository: string;
+  pullRequests: Record<number, PullRequestRecord>;
+}
+export interface FailureAnalysis {
+  prNumber?: number;
+  sha: string;
+  check: CheckResult;
+  failingStep?: string;
+  logExcerpt: string;
+  retrieval: 'complete' | 'unavailable';
+  reason?: string;
+}
+export interface Diagnosis {
+  observedError: string;
+  evidenceRefs: string[];
+  hypotheses: { text: string; confidence: number; evidenceRefs: string[] }[];
+  confirmedCause: string | null;
+}
+export interface PrSummary {
+  pr: PullRequestRecord;
+  failures: FailureAnalysis[];
+  diagnosis?: Diagnosis;
+  repairs: { status: 'not_attempted' | 'succeeded' | 'failed'; reason?: string }[];
+  changedFiles: string[];
+  verification: { name: string; status: CheckResult['status'] }[];
+  unresolved: string[];
+  outcome: Outcome;
+}
 
 export interface MorningReport {
   reportVersion: 1;
@@ -49,7 +105,7 @@ export interface MorningReport {
     awaitingHuman: number;
     pullRequests: number;
   };
-  taskSummary: { total: number; byState: Record<TaskState, number> };
+  taskSummary: TaskSummary;
   tasks: {
     taskId: TaskId;
     issueId: string;
@@ -74,8 +130,9 @@ export interface MorningReport {
   recoveries: RecoveryRecord[];
   outcomes: { ref: string; kind: 'task' | 'operation'; outcome: Outcome; reason: string }[];
   humanActions: { taskId?: TaskId; action: string; reason: string }[];
-  prSummaries?: unknown[]; // P1, PrSummary[] (D12: stays unknown until P1)
+  prSummaries?: PrSummary[]; // P1
   dependencies?: unknown; // P1, DependencyReportSection
+  flakyTests?: FlakyTestVerdict[]; // P1, F26
   sections: Record<string, DataStatus>;
   narrative?: { text: string; generatedBy: 'reporter-agent'; model: string };
 }

@@ -360,15 +360,23 @@ export interface PublishInput {
   verification: VerificationResult;
   commitMessage: string;
 }
-export class PublishStage implements StageExecutor<PublishInput, PullRequestRef> {
+/** Result null: committed to the local repair branch only (`github.createPullRequests: false`). */
+export class PublishStage implements StageExecutor<PublishInput, PullRequestRef | null> {
   readonly stage = 'publish' as const;
   readonly agentId = null;
-  constructor(private readonly deps: { workspaces: WorkspaceManager; prs: PrService }) {}
+  constructor(
+    private readonly deps: { workspaces: WorkspaceManager; prs: PrService },
+    private readonly opts: { createPullRequests?: boolean } = {},
+  ) {}
 
-  async run(input: PublishInput, ctx: StageContext): Promise<Result<PullRequestRef>> {
+  async run(input: PublishInput, ctx: StageContext): Promise<Result<PullRequestRef | null>> {
     try {
       const { workspaces, prs } = this.deps;
       await workspaces.commit(input.workspace, input.task, input.commitMessage, input.verification.revision);
+      if (this.opts.createPullRequests === false) {
+        await workspaces.remove(input.workspace).catch(() => undefined);
+        return ok(null);
+      }
       const pushed = await workspaces.push(input.workspace);
       if (!pushed.ok) return fail(pushed.error);
       const pr = await prs.createForAcceptedTask(input.task, input.verification);

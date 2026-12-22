@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  ALL_TASK_STATES,
+  TASK_STATES,
   type AttemptRecord,
   type ExecutionEvent,
   type MorningReport,
@@ -31,7 +31,11 @@ function readJsonl<T>(filePath: string): T[] {
     try {
       out.push(JSON.parse(line) as T);
     } catch (e) {
-      reportError(e, undefined, { component: 'scripts/compare-report', operation: 'readJsonl', details: { filePath } });
+      reportError(e, undefined, {
+        component: 'scripts/compare-report',
+        operation: 'readJsonl',
+        details: { filePath },
+      });
     }
   }
   return out;
@@ -59,7 +63,8 @@ export function compareReportWithRunDir(runDir: string): CompareReportResult {
 
   const state = JSON.parse(readFileSync(statePath, 'utf8')) as RunState;
   const report = JSON.parse(readFileSync(reportPath, 'utf8')) as MorningReport;
-  const history = readJsonl<AttemptRecord>(historyPath);
+  // one record per stage; an attempt is one repair
+  const history = readJsonl<AttemptRecord>(historyPath).filter((h) => h.stage === 'repair');
   const events = readJsonl<ExecutionEvent>(eventsPath);
 
   const check = (field: string, expected: unknown, actual: unknown): void => {
@@ -75,15 +80,13 @@ export function compareReportWithRunDir(runDir: string): CompareReportResult {
   check('taskSummary.total', tasks.length, report.taskSummary.total);
   check('tasks.length', tasks.length, report.tasks.length);
 
-  const expectedByState = Object.fromEntries(
-    ALL_TASK_STATES.map((s) => [s, 0]),
-  ) as Record<TaskState, number>;
+  const expectedByState = Object.fromEntries(TASK_STATES.map((s) => [s, 0])) as Record<TaskState, number>;
   for (const t of tasks) {
     expectedByState[t.state] = (expectedByState[t.state] ?? 0) + 1;
   }
 
   let reportByStateSum = 0;
-  for (const st of ALL_TASK_STATES) {
+  for (const st of TASK_STATES) {
     check(`taskSummary.byState.${st}`, expectedByState[st], report.taskSummary.byState[st]);
     reportByStateSum += report.taskSummary.byState[st] ?? 0;
   }
@@ -123,8 +126,13 @@ export function compareReportWithRunDir(runDir: string): CompareReportResult {
   }
 
   const failedOpEvents = events.filter((ev) => ev.type.endsWith('.failed') || ev.status === 'failed');
+  const failedWorkflows = state.workflows.filter((w) => w.state === 'failed' && w.kind !== 'tech_debt');
   const reportOpOutcomes = report.outcomes.filter((o) => o.kind === 'operation');
-  check('outcomes.failedOperationsCount', failedOpEvents.length, reportOpOutcomes.length);
+  check(
+    'outcomes.failedOperationsCount',
+    failedOpEvents.length + failedWorkflows.length,
+    reportOpOutcomes.length,
+  );
 
   return {
     valid: mismatches.length === 0,
@@ -146,7 +154,9 @@ if (isEntrypoint) {
   } else {
     console.error(`FAIL: ${result.mismatches.length} mismatch(es) found:`);
     for (const m of result.mismatches) {
-      console.error(`  ${m.field}: expected=${JSON.stringify(m.expected)} actual=${JSON.stringify(m.actual)}`);
+      console.error(
+        `  ${m.field}: expected=${JSON.stringify(m.expected)} actual=${JSON.stringify(m.actual)}`,
+      );
     }
     process.exit(1);
   }

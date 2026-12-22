@@ -1,14 +1,12 @@
 import { z } from 'zod';
+import type { NightGuardConfig } from '../contracts/config.js';
 import { DEFAULT_CONFIG, DEFAULT_EXCLUDES, DEFAULT_PROTECTED_PATHS } from './defaults.js';
 
 const SHELL_METACHAR_REGEX = /[;|&><$`]/;
 
-const SafeCommandStringSchema = z
-  .string()
-  .refine((val) => !SHELL_METACHAR_REGEX.test(val), {
-    message:
-      'Command must not contain shell metacharacters (;, |, &, >, <, $, `). Example: "npm run build"',
-  });
+const SafeCommandStringSchema = z.string().refine((val) => !SHELL_METACHAR_REGEX.test(val), {
+  message: 'Command must not contain shell metacharacters (;, |, &, >, <, $, `). Example: "npm run build"',
+});
 
 export const RepositoryConfigSchema = z
   .object({
@@ -30,7 +28,7 @@ export const WorkflowTogglesSchema = z
 
 export const SonarConfigSchema = z
   .object({
-    baseUrl: z.string().url().default(DEFAULT_CONFIG.sonar.baseUrl),
+    baseUrl: z.url().default(DEFAULT_CONFIG.sonar.baseUrl),
     organization: z.string().default(DEFAULT_CONFIG.sonar.organization),
     projectKey: z.string().default(DEFAULT_CONFIG.sonar.projectKey),
     analysisMode: z.enum(['branch', 'pull_request']).default(DEFAULT_CONFIG.sonar.analysisMode),
@@ -71,13 +69,10 @@ export const OmegaConfigSchema = z
 export const TirionConfigSchema = z
   .object({
     binary: z.string().min(1).default(DEFAULT_CONFIG.tirion.binary),
-    mode: z.enum(['ask', 'plan', 'build', 'orchestrate', 'freehand']).default(DEFAULT_CONFIG.tirion.mode),
+    mode: z.enum(['build']).default(DEFAULT_CONFIG.tirion.mode),
     permissionMode: z
       .enum(['fail-on-ask', 'allow-and-record'], {
-        errorMap: () => ({
-          message:
-            'Must be "fail-on-ask" or "allow-and-record" ("auto-approve-ask" is forbidden for safety).',
-        }),
+        error: 'Must be "fail-on-ask" or "allow-and-record" ("auto-approve-ask" is forbidden for safety).',
       })
       .default(DEFAULT_CONFIG.tirion.permissionMode),
     timeoutSec: z.number().int().min(10).max(3600).default(DEFAULT_CONFIG.tirion.timeoutSec),
@@ -88,8 +83,11 @@ export const TirionConfigSchema = z
 
 export const VerificationConfigSchema = z
   .object({
-    buildCommand: SafeCommandStringSchema.optional().default(DEFAULT_CONFIG.verification.buildCommand),
-    testCommand: SafeCommandStringSchema.optional().default(DEFAULT_CONFIG.verification.testCommand),
+    // No defaults: without a value the target's own scripts decide (doc 03 §2.2). A default `npm run build`
+    // would reject every repair in a repository that has no build script.
+    buildCommand: SafeCommandStringSchema.optional(),
+    testCommand: SafeCommandStringSchema.optional(),
+    installCommand: SafeCommandStringSchema.optional(),
     junitPath: z.string().min(1).optional(),
     regression: z.boolean().default(DEFAULT_CONFIG.verification.regression),
     commandTimeoutSec: z
@@ -140,7 +138,7 @@ export const LoggingConfigSchema = z
 
 export const FlakyConfigSchema = z
   .object({
-    maxReruns: z.number().int().min(1).max(50).default(DEFAULT_CONFIG.flaky.maxReruns),
+    maxReruns: z.number().int().min(1).max(20).default(DEFAULT_CONFIG.flaky.maxReruns),
     minRuns: z.number().int().min(2).max(50).default(DEFAULT_CONFIG.flaky.minRuns),
     verifyRuns: z.number().int().min(2).max(100).default(DEFAULT_CONFIG.flaky.verifyRuns),
   })
@@ -149,20 +147,27 @@ export const FlakyConfigSchema = z
 export const NightGuardConfigSchema = z
   .object({
     $schema: z.string().optional(),
-    repository: RepositoryConfigSchema.default({}),
-    workflows: WorkflowTogglesSchema.default({}),
-    sonar: SonarConfigSchema.default({}),
-    github: GitHubConfigSchema.default({}),
-    omega: OmegaConfigSchema.default({}),
-    tirion: TirionConfigSchema.default({}),
-    verification: VerificationConfigSchema.default({}),
-    limits: ExecutionLimitsSchema.default({}),
-    workspace: WorkspaceConfigSchema.default({}),
-    logging: LoggingConfigSchema.default({}),
-    flaky: FlakyConfigSchema.default({}),
+    repository: RepositoryConfigSchema.prefault({}),
+    workflows: WorkflowTogglesSchema.prefault({}),
+    sonar: SonarConfigSchema.prefault({}),
+    github: GitHubConfigSchema.prefault({}),
+    omega: OmegaConfigSchema.prefault({}),
+    tirion: TirionConfigSchema.prefault({}),
+    verification: VerificationConfigSchema.prefault({}),
+    limits: ExecutionLimitsSchema.prefault({}),
+    workspace: WorkspaceConfigSchema.prefault({}),
+    logging: LoggingConfigSchema.prefault({}),
+    flaky: FlakyConfigSchema.prefault({}),
   })
   .strict();
 
-export type NightGuardConfig = Readonly<z.infer<typeof NightGuardConfigSchema>>;
-export type WorkflowToggles = Readonly<z.infer<typeof WorkflowTogglesSchema>>;
-export type ExecutionLimits = Readonly<z.infer<typeof ExecutionLimitsSchema>>;
+/** What the schema produces satisfies the shared NightGuardConfig type; checked here at compile time. */
+export const parseNightGuardConfig = (
+  input: unknown,
+): { success: true; data: NightGuardConfig } | { success: false; error: z.ZodError } =>
+  NightGuardConfigSchema.safeParse(input);
+export type { NightGuardConfig };
+
+/** Source of schemas/nightguard.config.schema.json: what may be written in the file, defaults left out. */
+export const nightGuardConfigJsonSchema = (): Record<string, unknown> =>
+  z.toJSONSchema(NightGuardConfigSchema, { target: 'draft-7', io: 'input' }) as Record<string, unknown>;

@@ -9,6 +9,9 @@
   "engines": {
     "node": ">=22.18.0"
   },
+  "bin": {
+    "nightguard": "./dist/cli.js"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -19,7 +22,8 @@
   },
   "files": [
     "dist",
-    "prompts"
+    "prompts",
+    "schemas"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -30,12 +34,26 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:live": "vitest run tests/live",
+    "schemas:generate": "tsx scripts/generate-schemas.ts",
+    "validate-logs": "tsx scripts/validate-logs.ts",
+    "compare-report": "tsx scripts/compare-report.ts",
     "deps:circular": "madge --circular --extensions ts --ts-config tsconfig.json src",
     "validate": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm deps:circular && pnpm test && pnpm build"
   },
   "dependencies": {
     "@future-agi/omega-core": "1.9.0",
+    "@octokit/plugin-retry": "7.2.1",
+    "@octokit/plugin-throttling": "9.6.1",
+    "@octokit/rest": "21.1.1",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
+    "commander": "13.1.0",
     "cross-spawn": "7.1.2",
+    "dotenv": "16.6.1",
+    "execa": "10.2.1",
+    "fast-glob": "3.3.3",
+    "ignore": "7.0.18",
+    "pino": "9.14.0",
     "ulid": "3.0.2",
     "yaml": "2.9.1",
     "zod": "4.6.7"
@@ -47,6 +65,7 @@
     "eslint": "10.17.0",
     "madge": "8.0.0",
     "prettier": "3.10.3",
+    "tsx": "^4.23.16",
     "typescript": "6.0.3",
     "typescript-eslint": "8.76.0",
     "vitest": "5.1.2"

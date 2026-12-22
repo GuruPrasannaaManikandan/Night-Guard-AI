@@ -34,7 +34,7 @@ function childScript(dir: string, body: string): string {
 }
 
 describe('F74 Background Processing', () => {
-  it('detached child starts, parent sees session.started, records the pid and returns', async () => {
+  it('detached child starts, parent sees session.started, returns its pid', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ng-detach-'));
     const events = join(dir, 'events.jsonl');
     const entry = childScript(
@@ -58,7 +58,6 @@ describe('F74 Background Processing', () => {
     );
     expect(r.ok).toBe(true);
     if (!r.ok) return;
-    expect(store.artifacts.get('pid.json')).toMatchObject({ pid: r.value.pid });
     expect(isPidAlive(r.value.pid)).toBe(true); // still running after the parent call returned
   }, 20_000);
 

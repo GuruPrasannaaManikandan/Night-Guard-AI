@@ -15,10 +15,7 @@ export interface LogValidationResult {
   issues: LogValidationIssue[];
 }
 
-export function validateLogFile(
-  filePath: string,
-  opts?: { requireRunId?: boolean },
-): LogValidationResult {
+export function validateLogFile(filePath: string, opts?: { requireRunId?: boolean }): LogValidationResult {
   const requireRunId = opts?.requireRunId ?? true;
   if (!existsSync(filePath)) {
     return {

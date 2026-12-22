@@ -1,44 +1,29 @@
-import { randomBytes } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { hostname } from 'node:os';
-import { join, resolve } from 'node:path';
-import { ulid } from 'ulid';
-import { computeConfigHash, ConfigLoader } from '../../config/ConfigLoader.js';
+/**
+ * `nightguard run` (F90, F72–F75): checks the prerequisites, then `runSession` owns the run: lock, state,
+ * signals, heartbeat, schedule, engine, report and exit code. "started" is printed only once it really is.
+ */
+import { join } from 'node:path';
+import type { RunId } from '../../contracts/common.js';
+import type { NightGuardConfig } from '../../contracts/config.js';
+import { newRunId } from '../../contracts/ids.js';
+import type { RunOptions, WorkflowKind } from '../../contracts/orchestration.js';
+import { computeConfigHash } from '../../config/index.js';
+import { CRON_NOT_IMPLEMENTED, parseStartAt, runSession, spawnDetached } from '../../orchestration/index.js';
+import { FileStateStore } from '../../persistence/FileStateStore.js';
+import { composeRun, openTarget, selectedWorkflows } from '../compose.js';
+import type { CliDeps } from '../deps.js';
+import { EXIT_CONFIG_OR_PREREQ, EXIT_FAILED, EXIT_OK, EXIT_USAGE, type ExitCode } from '../exitCodes.js';
 import {
-  STATE_SCHEMA_VERSION,
-  type ExecutionEvent,
-  type MaintenanceSession,
-  type PrSummary,
-  type RunId,
-  type RunOptions,
-  type RunState,
-  type WorkflowKind,
-} from '../../contracts/index.js';
-import { OctokitGitHubAdapter } from '../../integrations/github/GitHubAdapter.js';
-import { EventLogSink } from '../../logging/EventLogSink.js';
-import { createRunLogger, reportError } from '../../logging/Logger.js';
-import { Diagnoser } from '../../pr-monitoring/Diagnoser.js';
-import { FailureAnalyzer } from '../../pr-monitoring/FailureAnalyzer.js';
-import { PrMonitor } from '../../pr-monitoring/PrMonitor.js';
-import { buildPrSummary } from '../../pr-monitoring/PrSummary.js';
-import { DefaultBranchDetector } from '../../repository/BranchDetector.js';
-import { defaultGit } from '../../repository/git.js';
-import { LocalRepositoryAdapter } from '../../repository/RepositoryAdapter.js';
-import { DefaultRepositoryScanner } from '../../repository/RepositoryScanner.js';
-import { defaultCliIo, type CliDeps } from '../deps.js';
-import {
-  EXIT_CONFIG_OR_PREREQ,
-  EXIT_FAILED,
-  EXIT_OK,
-  EXIT_RUN_LOCKED,
-  EXIT_USAGE,
-  type ExitCode,
-} from '../exitCodes.js';
-import { resolveRunsDir } from '../runLocator.js';
-import { runDoctorChecks } from './doctor.js';
-import { checkActiveLock } from './resume.js';
+  commandEnv,
+  loadConfig,
+  reportFailure,
+  reportOutcome,
+  runsDirOf,
+  type GlobalOptions,
+} from '../shared.js';
+import { ALL_DOCTOR_CHECK_IDS, runDoctorChecks } from './doctor.js';
 
-export interface RunCommandOptions {
+export interface RunCommandOptions extends GlobalOptions {
   unattended?: boolean;
   detach?: boolean;
   maxTasks?: number;
@@ -47,414 +32,157 @@ export interface RunCommandOptions {
   dryRun?: boolean;
   startAt?: string;
   cron?: string;
-  json?: boolean;
-  configPath?: string;
-  runsDir?: string;
-  logLevel?: 'debug' | 'info' | 'warn' | 'error';
+  /** Set by the parent of a detached run (runtime/Detach). */
+  internalChild?: boolean;
+  runId?: RunId;
 }
 
-const VALID_WORKFLOWS = new Set<WorkflowKind>([
-  'tech_debt',
-  'pr_monitoring',
-  'flaky_tests',
-  'dependencies',
-]);
+const WORKFLOWS: readonly WorkflowKind[] = ['tech_debt', 'pr_monitoring', 'flaky_tests', 'dependencies'];
 
-export function generateRunId(now: Date = new Date()): RunId {
-  const pad = (n: number): string => String(n).padStart(2, '0');
-  const y = now.getUTCFullYear();
-  const m = pad(now.getUTCMonth() + 1);
-  const d = pad(now.getUTCDate());
-  const hh = pad(now.getUTCHours());
-  const mm = pad(now.getUTCMinutes());
-  const ss = pad(now.getUTCSeconds());
-  const hex = randomBytes(3).toString('hex');
-  return `ng-${y}${m}${d}-${hh}${mm}${ss}-${hex}`;
+/** The doctor checks a run depends on. */
+export function prerequisites(workflows: readonly WorkflowKind[], dryRun: boolean): string[] {
+  const local = ['node', 'git', 'config', 'repo'];
+  if (!workflows.includes('tech_debt'))
+    return workflows.includes('pr_monitoring') ? [...local, 'github.auth'] : local;
+  if (!dryRun) return [...ALL_DOCTOR_CHECK_IDS];
+  // Planning reads SonarQube and uses Omega; nothing is repaired, scanned or pushed.
+  const plan = [...local, 'sonar.auth', 'sonar.project', 'omega.package', 'omega.model'];
+  return workflows.includes('pr_monitoring') ? [...plan, 'github.auth'] : plan;
 }
 
-function updateRunIndex(
-  runsDir: string,
-  entry: { runId: RunId; state: MaintenanceSession['state']; startedAt: string },
-): void {
-  const indexPath = join(runsDir, 'index.json');
-  let entries: { runId: RunId; state: MaintenanceSession['state']; startedAt: string }[] = [];
-  if (existsSync(indexPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(indexPath, 'utf8'));
-      if (Array.isArray(parsed)) {
-        entries = parsed;
-      }
-    } catch {
-      entries = [];
-    }
-  }
-  const idx = entries.findIndex((e) => e.runId === entry.runId);
-  if (idx >= 0) {
-    entries[idx] = entry;
-  } else {
-    entries.push(entry);
-  }
-  writeFileSync(indexPath, `${JSON.stringify(entries, null, 2)}\n`, 'utf8');
+/** The command line of the detached child: the same options without --detach. */
+function childArgs(o: RunCommandOptions): string[] {
+  const value = (flag: string, v: string | number | undefined) => (v === undefined ? [] : [flag, String(v)]);
+  return [
+    ...value('--config', o.configPath),
+    ...value('--runs-dir', o.runsDir),
+    ...value('--log-level', o.logLevel),
+    'run',
+    ...(o.unattended ? ['--unattended'] : []),
+    ...(o.dryRun ? ['--dry-run'] : []),
+    ...value('--max-tasks', o.maxTasks),
+    ...value('--max-duration', o.maxDuration),
+    ...value('--workflows', o.workflows),
+    ...value('--start-at', o.startAt),
+  ];
 }
 
-function appendEventToFile(eventsPath: string, event: ExecutionEvent): void {
-  appendFileSync(eventsPath, `${JSON.stringify(event)}\n`, 'utf8');
-}
-
-export async function runStartCommand(
-  options: RunCommandOptions,
-  deps: CliDeps = {},
-): Promise<ExitCode> {
-  const cwd = deps.cwd ?? process.cwd();
-  const env = deps.env ?? process.env;
-  const io = deps.io ?? defaultCliIo;
-
-  // F73 / §4.2: --cron is deferred (P2) -> exit 2
-  if (options.cron) {
-    const msg = 'scheduled cron execution is not implemented (P2). Use --start-at <ISO8601> for delayed start.';
-    if (options.json) {
-      io.stdout(JSON.stringify({ ok: false, code: 'NOT_IMPLEMENTED', message: msg }));
-    } else {
-      io.stderr(msg);
-    }
+export async function runStartCommand(o: RunCommandOptions, deps: CliDeps = {}): Promise<ExitCode> {
+  const c = commandEnv(deps);
+  const { cwd, env, io } = c;
+  if (o.cron) {
+    if (o.json)
+      io.stdout(
+        JSON.stringify({ ok: false, code: 'NOT_IMPLEMENTED', message: CRON_NOT_IMPLEMENTED.message }),
+      );
+    else io.stderr(`${CRON_NOT_IMPLEMENTED.message}. Use --start-at <ISO8601> for a delayed start.`);
     return EXIT_USAGE;
   }
-
-  // Parse workflows list if provided
-  let workflowsList: WorkflowKind[] | undefined;
-  if (options.workflows) {
-    const parsed = options.workflows
-      .split(',')
-      .map((w) => w.trim())
-      .filter((w) => w.length > 0);
-    const invalid = parsed.filter((w) => !VALID_WORKFLOWS.has(w as WorkflowKind));
-    if (invalid.length > 0 || parsed.length === 0) {
-      io.stderr(
-        `Invalid --workflows value: "${options.workflows}". Allowed: tech_debt, pr_monitoring, flaky_tests, dependencies.`,
-      );
-      return EXIT_USAGE;
-    }
-    workflowsList = parsed as WorkflowKind[];
+  const named = o.workflows
+    ?.split(',')
+    .map((w) => w.trim())
+    .filter(Boolean);
+  if (named && (!named.length || named.some((w) => !WORKFLOWS.includes(w as WorkflowKind)))) {
+    io.stderr(`Invalid --workflows value: "${o.workflows}". Allowed: ${WORKFLOWS.join(', ')}.`);
+    return EXIT_USAGE;
+  }
+  let startAt: Date | undefined;
+  if (o.startAt) {
+    const at = parseStartAt(o.startAt);
+    // The parent of a detached run has checked it; the time may pass while the child starts.
+    if (at.ok) startAt = at.value;
+    else if (!o.internalChild) return reportFailure(io, at.error, o.json);
   }
 
-  // Validate --start-at (F73)
-  if (options.startAt) {
-    const ts = Date.parse(options.startAt);
-    if (Number.isNaN(ts) || ts <= Date.now()) {
-      io.stderr(
-        `[CONFIG_INVALID] Invalid or past --start-at timestamp: "${options.startAt}". Provide a future ISO-8601 timestamp.`,
-      );
+  const loaded = loadConfig(c, o, {
+    ...(o.maxTasks !== undefined ? { maxTasks: o.maxTasks } : {}),
+    ...(o.maxDuration !== undefined ? { maxDurationMinutes: o.maxDuration } : {}),
+    ...(named ? { workflows: named } : {}),
+  });
+  if (!loaded.ok) return reportFailure(io, loaded.error, o.json);
+  const config: NightGuardConfig = loaded.value;
+  const workflows = selectedWorkflows(config);
+  if (!workflows.length) {
+    io.stderr('No workflow is enabled: set one under "workflows" in the configuration, or use --workflows.');
+    return EXIT_CONFIG_OR_PREREQ;
+  }
+  const dryRun = Boolean(o.dryRun);
+
+  // The detached child's parent has just made these (live) checks.
+  if (!o.internalChild) {
+    const checks = await runDoctorChecks({ only: prerequisites(workflows, dryRun), cwd, env, config }, deps);
+    const failed = checks.filter((x) => x.required && x.status === 'fail');
+    if (failed.length) {
+      if (o.json)
+        io.stdout(JSON.stringify({ ok: false, code: 'PREREQUISITES_FAILED', failedChecks: failed }));
+      else
+        io.stderr(
+          ['Prerequisites failed, no run was started:', ...failed.map((x) => `  ${x.id}: ${x.detail}`)].join(
+            '\n',
+          ),
+        );
       return EXIT_CONFIG_OR_PREREQ;
     }
   }
+  const needGitHub =
+    workflows.includes('pr_monitoring') ||
+    (workflows.includes('tech_debt') && !dryRun && config.github.createPullRequests);
+  const target = await openTarget({ config, cwd, env, needGitHub }, deps);
+  if (!target.ok) return reportFailure(io, target.error, o.json, EXIT_CONFIG_OR_PREREQ);
 
-  const loader = new ConfigLoader();
-  const cfgRes = loader.load({
-    cwd,
-    env,
-    cli: {
-      configPath: options.configPath,
-      runsDir: options.runsDir,
-      logLevel: options.logLevel,
-      maxTasks: options.maxTasks,
-      maxDurationMinutes: options.maxDuration,
-      workflows: workflowsList,
-    },
-    allowMissingDefault: false,
-  });
+  const runsDir = runsDirOf(c, o);
+  const runId = o.runId ?? newRunId();
+  const logPath = join(runsDir, runId, 'night-shift.log');
+  const started = (pid: number, how: string) => {
+    if (o.internalChild) return;
+    if (o.json) io.stdout(JSON.stringify({ runId, pid, logPath }));
+    else io.stdout(`Run ${runId} ${how}\nLog: ${logPath}`);
+  };
 
-  if (!cfgRes.ok) {
-    if (options.json) {
-      io.stdout(JSON.stringify({ ok: false, error: cfgRes.error }));
-    } else {
-      io.stderr(`[${cfgRes.error.code}] ${cfgRes.error.message}`);
-    }
-    return EXIT_CONFIG_OR_PREREQ;
-  }
-
-  const config = cfgRes.value;
-  const activeWorkflows: WorkflowKind[] = workflowsList ?? [
-    ...(config.workflows.tech_debt ? (['tech_debt'] as const) : []),
-    ...(config.workflows.pr_monitoring ? (['pr_monitoring'] as const) : []),
-    ...(config.workflows.flaky_tests ? (['flaky_tests'] as const) : []),
-    ...(config.workflows.dependencies ? (['dependencies'] as const) : []),
-  ];
-
-  // Run doctor prerequisite checks BEFORE writing any 'running' state (F90)
-  const isPrMonitoringOnly =
-    activeWorkflows.length === 1 && activeWorkflows[0] === 'pr_monitoring';
-  const doctorOnly = options.dryRun
-    ? ['node', 'git', 'config', 'repo']
-    : isPrMonitoringOnly
-      ? ['node', 'git', 'config', 'repo', 'github.auth']
-      : undefined;
-
-  const doctorChecks = await runDoctorChecks(
-    {
-      only: doctorOnly,
-      cwd,
-      env,
-      configPath: options.configPath,
-    },
-    deps,
-  );
-  const failedChecks = doctorChecks.filter((c) => c.required && c.status === 'fail');
-  if (failedChecks.length > 0) {
-    const summary = failedChecks.map((c) => `${c.id}: ${c.detail}`).join('; ');
-    if (options.json) {
-      io.stdout(
-        JSON.stringify({
-          ok: false,
-          code: 'PREREQUISITES_FAILED',
-          failedChecks,
-        }),
+  if (o.detach) {
+    const child = await spawnDetached(
+      { runId, entry: deps.entry ?? (process.argv[1] as string), args: childArgs(o), logPath, cwd },
+      new FileStateStore({ runsDir }),
+    );
+    if (!child.ok) {
+      const code = child.error.details?.exitCode;
+      return reportFailure(
+        io,
+        child.error,
+        o.json,
+        typeof code === 'number' && code > 0 ? (code as ExitCode) : EXIT_FAILED,
       );
-    } else {
-      io.stderr(`Prerequisite doctor checks failed (no run started): ${summary}`);
     }
-    return EXIT_CONFIG_OR_PREREQ;
+    started(child.value.pid, `started in the background (pid ${child.value.pid})`);
+    return EXIT_OK;
   }
 
-  // Connect repository & check branch + lock
-  const git = deps.git ?? defaultGit;
-  const repoAdapter = new LocalRepositoryAdapter(git);
-  const repoPath = resolve(cwd, config.repository.path);
-  const connectRes = await repoAdapter.connect(repoPath);
-  if (!connectRes.ok) {
-    io.stderr(`[${connectRes.error.code}] ${connectRes.error.message}`);
-    return EXIT_CONFIG_OR_PREREQ;
-  }
-  const repoCtx = connectRes.value;
-
-  const lock = checkActiveLock(cwd, repoCtx.repositoryId);
-  if (lock.locked) {
-    const msg = `[RUN_LOCKED] Another active run (${lock.runId ?? 'unknown'}, pid ${lock.pid}) is running for repository ${repoCtx.repositoryId}.`;
-    if (options.json) {
-      io.stdout(JSON.stringify({ ok: false, code: 'RUN_LOCKED', message: msg }));
-    } else {
-      io.stderr(msg);
-    }
-    return EXIT_RUN_LOCKED;
-  }
-
-  const branchDetector = new DefaultBranchDetector(git);
-  const branchRes = await branchDetector.detect(repoCtx, {
-    defaultBranchOverride: config.repository.defaultBranchOverride,
-  });
-  const baseSha = branchRes.ok ? branchRes.value.defaultBranchSha : '';
-
-  const runId = generateRunId();
-  const runsDir = resolveRunsDir(cwd, options.runsDir, env['NIGHTGUARD_RUNS_DIR'], config.logging.runsDir);
-  const runDir = join(runsDir, runId);
-  const locksDir = resolve(cwd, '.nightguard', 'locks');
-  const lockPath = join(locksDir, `${repoCtx.repositoryId}.lock`);
-
-  mkdirSync(runDir, { recursive: true });
-  mkdirSync(locksDir, { recursive: true });
-  writeFileSync(
-    lockPath,
-    JSON.stringify({ runId, pid: process.pid, repositoryId: repoCtx.repositoryId, acquiredAt: new Date().toISOString() }),
-    'utf8',
-  );
-
-  const startedAt = new Date().toISOString();
-  const runOptions: RunOptions = {
-    unattended: Boolean(options.unattended),
-    detach: Boolean(options.detach),
+  const options: RunOptions = {
+    unattended: Boolean(o.unattended),
+    detach: Boolean(o.internalChild),
     maxDurationMinutes: config.limits.maxDurationMinutes,
     maxTasks: config.limits.maxTasksPerRun,
-    dryRun: Boolean(options.dryRun),
-    ...(options.startAt ? { startAt: options.startAt } : {}),
-    workflows: activeWorkflows,
+    dryRun,
+    ...(startAt ? { startAt: startAt.toISOString() } : {}),
+    workflows,
   };
-
-  const session: MaintenanceSession = {
-    runId,
-    repositoryId: repoCtx.repositoryId,
-    state: 'running',
-    startedAt,
-    baseSha,
-    options: runOptions,
-    configHash: computeConfigHash(config),
-    host: {
-      hostname: hostname(),
-      pid: process.pid,
-      platform: process.platform,
-      node: process.versions.node,
-    },
-  };
-
-  const state: RunState = {
-    schemaVersion: STATE_SCHEMA_VERSION,
-    session,
-    workflows: activeWorkflows.map((kind) => ({
-      workflowId: `${runId}:${kind}`,
-      runId,
-      kind,
-      state: 'running',
-      taskIds: [],
-    })),
-    tasks: {},
-    agents: {
-      scout: { agentId: 'scout', status: 'idle', updatedAt: startedAt },
-      planner: { agentId: 'planner', status: 'idle', updatedAt: startedAt },
-      repair: { agentId: 'repair', status: 'idle', updatedAt: startedAt },
-      verifier: { agentId: 'verifier', status: 'idle', updatedAt: startedAt },
-      reporter: { agentId: 'reporter', status: 'idle', updatedAt: startedAt },
-    },
-    plans: {},
-    issues: {},
-    lastCheckpointSeq: 0,
-    updatedAt: startedAt,
-  };
-
-  const statePath = join(runDir, 'state.json');
-  const eventsPath = join(runDir, 'events.jsonl');
-  const logger = createRunLogger({
-    runId,
-    component: 'cli/run',
-    level: config.logging.level,
-    filePath: join(runDir, 'nightguard.jsonl'),
-  });
-  const sink = new EventLogSink({
-    runId,
-    runDir,
-    logger,
-    maxLogFileMB: config.logging.maxLogFileMB,
-  });
-
-  let seq = 0;
-  const emitEvent = (
-    e: Omit<ExecutionEvent, 'eventId' | 'seq' | 'ts'>,
-  ): ExecutionEvent => {
-    seq += 1;
-    const full: ExecutionEvent = {
-      ...e,
-      eventId: ulid(),
-      seq,
-      ts: new Date().toISOString(),
-    };
-    appendEventToFile(eventsPath, full);
-    sink.handleEvent(full);
-    return full;
-  };
-
-  try {
-    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-    updateRunIndex(runsDir, { runId, state: 'running', startedAt });
-    emitEvent({
-      runId,
-      type: 'session.started',
-      status: 'started',
-      data: { options: runOptions, baseSha },
+  const run = composeRun({ runId, config, cwd, env, runsDir, target: target.value }, deps);
+  if (!o.internalChild && !o.json)
+    run.bus.subscribe((e) => {
+      if (e.type === 'session.scheduled') io.stdout(`Run ${runId} waits until ${String(e.data.startAt)}`);
     });
-
-    const logPath = sink.getHumanLogPath();
-    if (options.json) {
-      io.stdout(JSON.stringify({ runId, pid: process.pid, logPath }));
-    } else {
-      io.stdout(`Run ${runId} started`);
-      io.stdout(`Log: ${logPath}`);
-    }
-
-    if (deps.workflowEngine) {
-      await deps.workflowEngine.start(session);
-    } else if (isPrMonitoringOnly) {
-      // Execute Agneay's P1 PR monitoring pipeline (F16-F19, F23; F20-F22 deferred)
-      const gh = deps.githubAdapterFactory
-        ? deps.githubAdapterFactory(env['GITHUB_TOKEN'])
-        : new OctokitGitHubAdapter({ token: env['GITHUB_TOKEN'] });
-      const ghRepoRes = await gh.getRepository(repoCtx);
-      if (ghRepoRes.ok) {
-        const monitor = new PrMonitor(gh);
-        const pollRes = await monitor.poll(ghRepoRes.value.fullName, {
-          snapshotPath: join(runDir, 'pr-snapshot.json'),
-          fetchChecks: true,
-        });
-        if (pollRes.ok) {
-          const analyzer = new FailureAnalyzer(gh);
-          const diagnoser = new Diagnoser();
-          const summaries: PrSummary[] = [];
-
-          for (const pr of pollRes.value.pullRequests) {
-            const failedChecks = (pr.checks ?? []).filter((c) => c.status === 'failure');
-            const failures = [];
-            for (const check of failedChecks) {
-              failures.push(await analyzer.analyze(check, { sha: pr.headSha, prNumber: pr.number }));
-            }
-            let diagnosis;
-            if (failures[0]) {
-              const diagRes = await diagnoser.diagnose(failures[0]);
-              if (diagRes.ok) diagnosis = diagRes.value;
-            }
-            summaries.push(buildPrSummary({ pr, failures, diagnosis }));
-          }
-
-          writeFileSync(
-            join(runDir, 'pr-summaries.json'),
-            `${JSON.stringify(summaries, null, 2)}\n`,
-            'utf8',
-          );
-        }
-      }
-
-      state.session.state = 'completed';
-      state.session.endedAt = new Date().toISOString();
-      state.workflows = state.workflows.map((w) => ({ ...w, state: 'completed' }));
-      state.updatedAt = state.session.endedAt;
-      writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-      updateRunIndex(runsDir, { runId, state: 'completed', startedAt });
-      emitEvent({
-        runId,
-        type: 'session.completed',
-        status: 'succeeded',
-        data: { summary: 'pr_monitoring completed (F20-F22 repair deferred)' },
-      });
-    } else if (options.dryRun) {
-      const scanner = new DefaultRepositoryScanner();
-      const scan = await scanner.scan(repoCtx, { exclude: config.repository.exclude });
-      emitEvent({
-        runId,
-        type: 'scan.completed',
-        status: 'succeeded',
-        data: {
-          files: scan.files.length,
-          manifests: scan.manifests.length,
-          warnings: scan.warnings.length,
-        },
-      });
-      state.session.state = 'completed';
-      state.session.endedAt = new Date().toISOString();
-      state.workflows = state.workflows.map((w) => ({ ...w, state: 'completed' }));
-      state.updatedAt = state.session.endedAt;
-      writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-      updateRunIndex(runsDir, { runId, state: 'completed', startedAt });
-      emitEvent({
-        runId,
-        type: 'session.completed',
-        status: 'succeeded',
-        data: { summary: `dry-run completed (${scan.files.length} files scanned)` },
-      });
-    }
-
-    await logger.flush();
-    return EXIT_OK;
-  } catch (e) {
-    logger.logError(e, { component: 'cli/run', operation: 'runStartCommand' });
-    state.session.state = 'failed';
-    state.session.endedAt = new Date().toISOString();
-    state.updatedAt = state.session.endedAt;
-    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-    updateRunIndex(runsDir, { runId, state: 'failed', startedAt });
-    await logger.flush();
-    return EXIT_FAILED;
-  } finally {
-    if (existsSync(lockPath)) {
-      try {
-        unlinkSync(lockPath);
-      } catch (e) {
-        reportError(e, undefined, { component: 'cli/run', operation: 'releaseLock', details: { lockPath } });
-      }
-    }
-  }
+  const out = await runSession({
+    ...run.session,
+    session: {
+      runId,
+      repositoryId: target.value.repository.repositoryId,
+      baseSha: target.value.branches.defaultBranchSha,
+      options,
+      configHash: computeConfigHash(config),
+    },
+    ...(startAt ? { startAt } : {}),
+    onStarted: () => started(process.pid, 'started'),
+  });
+  await run.close();
+  return reportOutcome(io, out, o.json);
 }

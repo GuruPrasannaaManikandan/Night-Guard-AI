@@ -1,11 +1,12 @@
-import { existsSync, readFileSync, statSync, watch } from 'node:fs';
+import { closeSync, existsSync, openSync, readSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ExecutionEvent, LogRecord } from '../../contracts/index.js';
 import { formatEventHuman, formatLogRecordHuman } from '../../logging/humanFormat.js';
 import { reportError, type LogLevel } from '../../logging/Logger.js';
-import { defaultCliIo, type CliDeps } from '../deps.js';
+import { type CliDeps } from '../deps.js';
 import { EXIT_NOT_FOUND, EXIT_OK, EXIT_SIGINT, EXIT_USAGE, type ExitCode } from '../exitCodes.js';
-import { resolveRunId, resolveRunsDir } from '../runLocator.js';
+import { resolveRunId } from '../runLocator.js';
+import { commandEnv, runsDirOf } from '../shared.js';
 
 export interface LogsCommandOptions {
   runId?: string;
@@ -16,6 +17,7 @@ export interface LogsCommandOptions {
   since?: string;
   json?: boolean;
   runsDir?: string;
+  configPath?: string;
 }
 
 const LEVEL_RANK: Record<LogLevel, number> = {
@@ -135,14 +137,10 @@ function formatOutputLine(entry: ParsedEntry, jsonMode: boolean): string {
   return entry.rawLine;
 }
 
-export async function runLogsCommand(
-  options: LogsCommandOptions,
-  deps: CliDeps = {},
-): Promise<ExitCode> {
-  const cwd = deps.cwd ?? process.cwd();
-  const env = deps.env ?? process.env;
-  const io = deps.io ?? defaultCliIo;
-  const runsDir = resolveRunsDir(cwd, options.runsDir, env['NIGHTGUARD_RUNS_DIR']);
+export async function runLogsCommand(options: LogsCommandOptions, deps: CliDeps = {}): Promise<ExitCode> {
+  const c = commandEnv(deps);
+  const { io } = c;
+  const runsDir = runsDirOf(c, options);
 
   let minLevel: LogLevel | undefined;
   if (options.level) {
@@ -210,32 +208,33 @@ export async function runLogsCommand(
     }
   };
 
-  const initialContent = readFileSync(targetPath, 'utf8');
-  emitChunk(initialContent);
+  const initial = readFileSync(targetPath);
+  // A line that is still being written is shown once it is complete.
+  let offset = options.follow ? initial.lastIndexOf(10) + 1 : initial.length;
+  emitChunk(initial.subarray(0, offset).toString('utf8'));
+  if (!options.follow) return EXIT_OK;
 
-  if (!options.follow) {
-    return EXIT_OK;
-  }
-
-  let offset = statSync(targetPath).size;
-
-  return await new Promise<ExitCode>((resolvePromise) => {
-    const watcher = watch(targetPath, () => {
+  let interrupted = false;
+  process.once('SIGINT', () => (interrupted = true));
+  while (!interrupted) {
+    await new Promise((r) => setTimeout(r, 300));
+    try {
+      const { size } = statSync(targetPath);
+      if (size < offset) offset = 0; // the log was rotated
+      if (size === offset) continue;
+      const added = Buffer.alloc(size - offset);
+      const fd = openSync(targetPath, 'r');
       try {
-        const size = statSync(targetPath).size;
-        if (size <= offset) return;
-        const full = readFileSync(targetPath);
-        const delta = full.subarray(offset, size).toString('utf8');
-        offset = size;
-        emitChunk(delta);
-      } catch (e) {
-        reportError(e, undefined, { component: 'cli/logs', operation: 'followWatch', details: { targetPath } });
+        readSync(fd, added, 0, added.length, offset);
+      } finally {
+        closeSync(fd);
       }
-    });
-
-    process.once('SIGINT', () => {
-      watcher.close();
-      resolvePromise(EXIT_SIGINT);
-    });
-  });
+      const complete = added.lastIndexOf(10) + 1;
+      emitChunk(added.subarray(0, complete).toString('utf8'));
+      offset += complete;
+    } catch {
+      // between the rename and the first line of the new file
+    }
+  }
+  return EXIT_SIGINT;
 }

@@ -1,10 +1,4 @@
-import type {
-  MaintenanceSession,
-  QualityGateResult,
-  RecoveryRecord,
-  Result,
-  RunId,
-} from '../contracts/index.js';
+import type { QualityGateResult, Result } from '../contracts/index.js';
 import type { GitHubAdapter } from '../integrations/github/GitHubAdapter.js';
 import type { Git } from '../repository/git.js';
 
@@ -23,17 +17,6 @@ export interface DoctorReport {
   checks: DoctorCheckResult[];
 }
 
-export interface WorkflowEngineLike {
-  start(session: MaintenanceSession): Promise<void>;
-  resume(runId: RunId, plan: RecoveryRecord): Promise<void>;
-  requestStop?(reason: string): Promise<void>;
-}
-
-export interface RecoveryServiceLike {
-  plan(runId: RunId): Promise<Result<RecoveryRecord>>;
-  apply(record: RecoveryRecord): Promise<void>;
-}
-
 export interface SonarClientLike {
   validateAuth(): Promise<Result<{ valid: boolean }>>;
   getProject(): Promise<Result<{ key: string; name: string; organization: string }>>;
@@ -49,7 +32,7 @@ export interface TirionPreflightLike {
 }
 
 export interface OmegaProbeLike {
-  probe(): Promise<Result<{ packageVersion?: string; modelReachable: boolean; detail?: string }>>;
+  probe(): Promise<Result<string>>;
 }
 
 export interface CliIo {
@@ -63,17 +46,12 @@ export interface CliDeps {
   io?: CliIo;
   git?: Git;
   githubAdapterFactory?: (token?: string) => GitHubAdapter;
-  workflowEngine?: WorkflowEngineLike;
-  recoveryService?: RecoveryServiceLike;
+  /** Script a detached child is started with; default: the running one (dist/cli.js). */
+  entry?: string;
   sonarClient?: SonarClientLike;
   tirionPreflight?: TirionPreflightLike;
   omegaProbe?: OmegaProbeLike;
-  doctorRunner?: (opts: {
-    only?: string[];
-    cwd: string;
-    env: Record<string, string | undefined>;
-    configPath?: string;
-  }) => Promise<DoctorCheckResult[]>;
+  doctorRunner?: (opts: { only?: string[]; cwd: string }) => Promise<DoctorCheckResult[]>;
   stopTimeoutMs?: number;
   stopPollIntervalMs?: number;
 }

@@ -63,6 +63,8 @@ export interface PrepareRunInput {
   /** Supervisor grace on top of tirion --timeout (default 60 s, doc 01 §4.6). */
   tirionGraceMs?: number;
   discoverInputs: WorkflowEngineDeps['discoverInputs'];
+  /** false: accepted repairs stay on local branches (`github.createPullRequests`). Default true. */
+  createPullRequests?: boolean;
   heartbeatStaleMs?: number;
 }
 
@@ -136,10 +138,14 @@ export async function prepareRun(input: PrepareRunInput): Promise<Result<Prepare
         limit: 'verificationTimeoutSec',
         activity,
       }),
-      publish: new PublishStage({ workspaces: services.workspaces, prs: services.prs }),
+      publish: new PublishStage(
+        { workspaces: services.workspaces, prs: services.prs },
+        { createPullRequests: input.createPullRequests ?? true },
+      ),
       report: new ReportStage(runtime, { maxRunDurationMs: limits.omegaMaxRunDurationMs, activity }),
     },
     discoverInputs: input.discoverInputs,
+    createPullRequests: input.createPullRequests ?? true,
   });
   return ok({ engine, tracker, runtime, subagentSessions });
 }

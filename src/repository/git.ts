@@ -19,7 +19,12 @@ export interface Git {
   listBranches(cwd: string): Promise<string[]>;
   listRemotes(cwd: string): Promise<{ name: string; url: string }[]>;
   symbolicRef(cwd: string, ref: string): Promise<string | null>;
-  worktreeAdd(cwd: string, worktreePath: string, branch: string, startPoint: string): Promise<GitCommandResult>;
+  worktreeAdd(
+    cwd: string,
+    worktreePath: string,
+    branch: string,
+    startPoint: string,
+  ): Promise<GitCommandResult>;
   worktreeRemove(cwd: string, worktreePath: string, force?: boolean): Promise<GitCommandResult>;
   resetHard(cwd: string, sha: string): Promise<GitCommandResult>;
   cleanFdx(cwd: string): Promise<GitCommandResult>;
@@ -45,6 +50,7 @@ export class ExecaGit implements Git {
       env: {
         ...process.env,
         GIT_TERMINAL_PROMPT: '0',
+        GCM_INTERACTIVE: 'never', // no sign-in window of Git Credential Manager at night
       },
     });
 
@@ -135,7 +141,9 @@ export class ExecaGit implements Git {
   }
 
   async worktreeRemove(cwd: string, worktreePath: string, force = false): Promise<GitCommandResult> {
-    const args = force ? ['worktree', 'remove', '--force', worktreePath] : ['worktree', 'remove', worktreePath];
+    const args = force
+      ? ['worktree', 'remove', '--force', worktreePath]
+      : ['worktree', 'remove', worktreePath];
     return this.run(cwd, args);
   }
 
@@ -153,9 +161,7 @@ export class ExecaGit implements Git {
 
   async push(cwd: string, remote: string, branch: string): Promise<GitCommandResult> {
     if (!branch.startsWith('nightguard/')) {
-      throw new Error(
-        `Safety violation: NightGuard refuses to push to non-repair branch "${branch}".`,
-      );
+      throw new Error(`Safety violation: NightGuard refuses to push to non-repair branch "${branch}".`);
     }
     // Never force-push
     return this.run(cwd, ['push', remote, branch]);

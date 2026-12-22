@@ -49,11 +49,8 @@ export type { RepairPrompt, TirionAdapter, TirionInvocation } from '../integrati
 export type { RepairService } from '../repair/types.js';
 export type { IssueService, Prioritiser, RepairPlanner, RiskAssessor } from '../maintenance/types.js';
 
-// ---- Agneay (doc 04) ----
-export interface RepositoryAdapter {
-  connect(path: string): Promise<Result<RepositoryContext>>;
-  getContext(): RepositoryContext;
-}
+// ---- Agneay (doc 04): declared by the owning modules ----
+export type { RepositoryAdapter } from '../repository/RepositoryAdapter.js';
 export interface RepositoryScanner {
   scan(ctx: RepositoryContext, opts: { exclude: string[]; maxFiles?: number }): Promise<ScanResult>;
 }
@@ -63,12 +60,6 @@ export interface BranchDetector {
 export interface Redactor {
   redact(text: string): string;
 }
-
-/**
- * ASSUMPTION (flagged for Agneay): doc 04 §6 names `ReportBuilder.build(runId)` → MorningReport and three
- * renderers but gives no signature. Orchestration needs only these two calls; Agneay's module should
- * satisfy (or replace) this transcription.
- */
 export interface ReportBuilder {
   build(runId: RunId): Promise<Result<MorningReport>>;
 }

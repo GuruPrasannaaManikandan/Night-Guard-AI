@@ -55,6 +55,7 @@ export interface Workflow {
   kind: WorkflowKind;
   state: 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
   taskIds: TaskId[];
+  error?: NightGuardError; // why it is `failed` (C28)
 }
 
 export type AgentState =
