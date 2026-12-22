@@ -1,249 +1,508 @@
-import { promises as fs } from 'node:fs';
+/**
+ * RecoveryService — doc 03 §5, F65/F67/F68. Decides from NightGuard state + git + GitHub; Omega records are
+ * evidence only.
+ *
+ * Split agreed with orchestration (OMEGA_INTEGRATION_NOTES §4):
+ *   plan(runId)    read-only: lock check, state ↔ checkpoint reconciliation, task classification, events
+ *                  `recovery.started`, `recovery.interrupted_detected`, `task.skipped_on_resume`; the
+ *                  RecoveryRecord is stored as artifact `recovery/<recoveredAt>.json`.
+ *   apply(record)  called by WorkflowEngine.resume: every change goes through TaskStateMachine (recovery: true),
+ *                  worktrees are reset, resumable tasks end `queued` (the engine only launches queued tasks),
+ *                  then checkpoint `recovery_completed` and `recovery.completed`.
+ */
 import path from 'node:path';
-import { err, ngError, NightGuardException, ok, type Result, type RunId, type TaskId } from '../contracts/common.js';
-import type { Checkpoint, RecoveryRecord, RunState } from '../contracts/persistence.js';
-import type { Workspace } from '../contracts/repair.js';
-import type { Task, TaskState } from '../contracts/tasks.js';
+import type { NightGuardError, Result, RunId, TaskId } from '../contracts/common.js';
+import type { EventBus, EventInput } from '../contracts/events.js';
+import type { RecoveryRecord, RunState } from '../contracts/persistence.js';
+import type { StateReason, Task, TaskState } from '../contracts/tasks.js';
 import { TERMINAL_TASK_STATES } from '../contracts/tasks.js';
-import type { PullRequestRecord, PullRequestRef } from '../contracts/verification.js';
-import type { CheckpointService } from '../core/checkpoints/CheckpointService.js';
+import type { PullRequestRecord, PullRequestRef, VerificationResult } from '../contracts/verification.js';
+import type { Workspace } from '../contracts/workspace.js';
+import { fail, makeError, NightGuardFailure, ok, toNightGuardError } from '../core/errors.js';
 import { atomicWrite } from '../persistence/atomicWrite.js';
 import type { FileStateStore } from '../persistence/FileStateStore.js';
 import { isPidAlive } from '../persistence/lock.js';
+import { verificationArtifactPath } from '../verification/artifacts.js';
+import { hasMarker, prUrl } from '../verification/PrService.js';
+import type { GitHubPort } from '../verification/PrService.js';
+import { promises as fs } from 'node:fs';
 
-const COMPONENT = 'recovery/RecoveryService';
+const C = 'recovery/RecoveryService';
 
 export interface RecoveryService {
   plan(runId: RunId): Promise<Result<RecoveryRecord>>;
   apply(record: RecoveryRecord): Promise<void>;
 }
 
-/** Ports to other owners' modules. Everything is injected so recovery stays testable without git/GitHub. */
+/** Subset of TaskStateMachine.transition's context that recovery uses (core/tasks/TaskStateMachine.ts). */
+export interface RecoveryTransitionContext {
+  reason?: StateReason;
+  error?: NightGuardError;
+  verification?: VerificationResult;
+  recovery?: boolean;
+  keepAttempt?: boolean;
+}
+export type TransitionFn = (
+  runId: RunId,
+  taskId: TaskId,
+  to: TaskState,
+  ctx?: RecoveryTransitionContext,
+) => Promise<Task>;
+
 export interface RecoveryDeps {
   store: FileStateStore;
-  checkpoints: CheckpointService;
+  bus: Pick<EventBus, 'emit'>;
+  /** Prasannaa: `sm.transition.bind(sm)`. */
+  transition: TransitionFn;
   workspace: {
     exists(ws: Workspace): Promise<boolean>;
     reset(ws: Workspace): Promise<void>;
-    /** Does the persisted ChangeSet patch still match the worktree diff? */
+    /** Does the worktree still hold exactly the change that was being verified? */
     patchMatches(task: Task): Promise<boolean>;
   };
-  /** Agneay: GitHubAdapter.findPullRequestByHead. Return null when none. */
-  findPullRequestByHead(branch: string): Promise<PullRequestRecord | null>;
-  /** Prasannaa: TaskStateMachine.transition — validates + persists + emits task.state_changed. */
-  transition(runId: RunId, taskId: TaskId, to: TaskState, opts: { reason: string; patch?: Partial<Task> }): Promise<void>;
-  /** Prasannaa: WorkflowEngine.resume. */
-  resume(runId: RunId, record: RecoveryRecord): Promise<void>;
-  prUrl?(number: number): string;
+  /** Agneay: GitHubAdapter.findPullRequestByHead (pass the adapter's method). */
+  findPullRequestByHead: GitHubPort['findPullRequestByHead'];
+  /** GitHubRepository.htmlUrl, for canonical PR URLs. */
+  repoHtmlUrl: string;
+  /** `.nightguard/locks` (SessionManager D16): a live pid in `<repositoryId>.lock` ⇒ RUN_LOCKED. */
+  locksDir?: string;
+  /**
+   * Optional engine hooks. Without them recovery falls back to safe behaviour that the current engine can run:
+   * rerun_verification → restart the stage (re-repair + verify); reconcile_pr without a PR → leave accepted,
+   * record PR_CREATE_FAILED on the task so the report shows it.
+   */
+  rerunVerification?: (runId: RunId, taskId: TaskId) => Promise<void>;
+  publishAccepted?: (runId: RunId, taskId: TaskId) => Promise<void>;
 }
 
-export const prMarker = (taskId: TaskId) => `<!-- nightguard:task=${taskId}`;
+const ACTIVE: readonly TaskState[] = ['assigned', 'running', 'verifying'];
 
-/** F65, F67, F68 — decides recovery from NightGuard state + git + GitHub. Omega records are evidence only. */
 export class DefaultRecoveryService implements RecoveryService {
   constructor(private readonly d: RecoveryDeps) {}
 
-  async plan(runId: RunId): Promise<Result<RecoveryRecord>> {
-    const { store } = this.d;
-    // 2. lock: a live engine still owns this run
-    const pid = await this.readPid(runId);
-    if (pid !== null && pid !== process.pid && isPidAlive(pid)) {
-      return err(ngError('RUN_LOCKED', 'state', `run ${runId} is still owned by live pid ${pid}`, { component: COMPONENT, operation: 'plan', runId, details: { pid } }));
-    }
-    // 1. state vs checkpoint
-    const reconciled = await this.loadReconciled(runId);
-    if (!reconciled.ok) return reconciled;
-    const { state, checkpoint } = reconciled.value;
-    const fromSeq = checkpoint?.seq ?? 0;
+  private emit(e: EventInput): Promise<unknown> {
+    return this.d.bus.emit(e);
+  }
 
-    await store.appendEvent({ runId, type: 'recovery.started', status: 'started', data: { fromSeq } });
+  // ------------------------------------------------------------------ plan
+  async plan(runId: RunId): Promise<Result<RecoveryRecord>> {
+    try {
+      return await this.planRun(runId);
+    } catch (e) {
+      // e.g. a corrupt events.jsonl: recovery refuses instead of guessing
+      return fail(toNightGuardError(e, 'RECOVERY_UNSAFE', C, 'plan', { runId }));
+    }
+  }
+
+  private async planRun(runId: RunId): Promise<Result<RecoveryRecord>> {
+    const pid = await this.ownerPid(runId);
+    if (pid !== null && pid !== process.pid && isPidAlive(pid)) {
+      return fail(
+        makeError('RUN_LOCKED', `run ${runId} is still owned by live pid ${pid}`, C, 'plan', {
+          runId,
+          details: { pid },
+        }),
+      );
+    }
+    const reconciled = await this.loadReconciled(runId);
+    if (!reconciled.ok) {
+      await this.emit({
+        runId,
+        type: 'recovery.failed',
+        status: 'failed',
+        error: reconciled.error,
+        data: {},
+      }).catch(() => undefined);
+      return reconciled;
+    }
+    const { state, fromSeq } = reconciled.value;
+    await this.emit({ runId, type: 'recovery.started', status: 'started', data: { fromSeq } });
 
     const record: RecoveryRecord = {
-      runId, recoveredAt: new Date().toISOString(), fromCheckpointSeq: fromSeq,
-      completed: [], toResume: [], needsHuman: [], outcome: 'recovered',
+      runId,
+      recoveredAt: new Date().toISOString(),
+      fromCheckpointSeq: fromSeq,
+      completed: [],
+      toResume: [],
+      needsHuman: [],
+      outcome: 'recovered',
     };
     const interrupted: { taskId: TaskId; lastState: TaskState; lastStage: string }[] = [];
-
     try {
-      for (const task of Object.values(state.tasks)) {
-        await this.classify(runId, state, task, record, interrupted);
-      }
-    } catch (e: any) {
-      const error = e instanceof NightGuardException ? e.error
-        : ngError('RECOVERY_UNSAFE', 'state', `recovery could not reconcile run ${runId}: ${e?.message}`, { component: COMPONENT, operation: 'plan', runId });
-      record.outcome = 'failed';
-      await store.appendEvent({ runId, type: 'recovery.failed', status: 'failed', error, data: { fromSeq } });
-      return err(error);
+      for (const task of Object.values(state.tasks)) await this.classify(runId, task, record, interrupted);
+    } catch (e) {
+      const error = toNightGuardError(e, 'RECOVERY_UNSAFE', C, 'plan', { runId });
+      await this.emit({ runId, type: 'recovery.failed', status: 'failed', error, data: { fromSeq } });
+      return fail(error);
     }
-
-    await store.appendEvent({ runId, type: 'recovery.interrupted_detected', status: 'info', data: { fromSeq, taskIds: interrupted.map((t) => t.taskId), tasks: interrupted } });
     if (record.needsHuman.length) record.outcome = 'partially_recovered';
-
-    // 4. persist record, checkpoint, emit
-    await store.update(runId, (s) => {
-      s.recoveries = [...(s.recoveries ?? []), record];
-      if (checkpoint) s.session.resumedFrom = [...(s.session.resumedFrom ?? []), { checkpointId: checkpoint.checkpointId, at: record.recoveredAt }];
+    await this.emit({
+      runId,
+      type: 'recovery.interrupted_detected',
+      status: 'info',
+      data: { fromSeq, taskIds: interrupted.map((t) => t.taskId), tasks: interrupted },
     });
-    await this.d.checkpoints.write(runId, 'recovery_completed');
-    await store.appendEvent({
-      runId, type: 'recovery.completed', status: 'succeeded',
-      data: { fromSeq, outcome: record.outcome, completed: record.completed, toResume: record.toResume, needsHuman: record.needsHuman, taskIds: record.toResume.map((t) => t.taskId) },
-    });
+    await this.d.store.writeArtifact(runId, recordPath(record), record);
     return ok(record);
   }
 
-  async apply(record: RecoveryRecord): Promise<void> {
-    await atomicWrite(path.join(this.d.store.runDir(record.runId), 'pid'), String(process.pid));
-    await this.d.resume(record.runId, record);
-  }
+  private async classify(
+    runId: RunId,
+    task: Task,
+    rec: RecoveryRecord,
+    interrupted: { taskId: TaskId; lastState: TaskState; lastStage: string }[],
+  ): Promise<void> {
+    const resume = (action: RecoveryRecord['toResume'][number]['action']) =>
+      rec.toResume.push({ taskId: task.taskId, action });
+    const human = (reason: string) => rec.needsHuman.push({ taskId: task.taskId, reason });
 
-  private async classify(runId: RunId, state: RunState, task: Task, rec: RecoveryRecord, interrupted: { taskId: TaskId; lastState: TaskState; lastStage: string }[]) {
-    const { store } = this.d;
-    const t = (to: TaskState, reason: string, patch?: Partial<Task>) => this.d.transition(runId, task.taskId, to, { reason, patch });
-    const markInterrupted = async () => {
-      interrupted.push({ taskId: task.taskId, lastState: task.state, lastStage: task.stage });
-      if (task.state !== 'interrupted') await t('interrupted', `recovery: was ${task.state} (${task.stage})`);
-    };
-    const restartStage = async (bumpAttempt: boolean) => {
-      if (task.workspace && (await this.d.workspace.exists(task.workspace))) {
-        await this.d.workspace.reset(task.workspace);
-        await store.appendEvent({ runId, type: 'workspace.reset', taskId: task.taskId, status: 'info', data: { path: task.workspace.path, branch: task.workspace.branch, baseSha: task.workspace.baseSha } });
-      }
-      const attempt = bumpAttempt ? task.attempt + 1 : task.attempt;
-      if (attempt > task.maxAttempts) {
-        await t('failed', 'retries_exhausted');
-        rec.completed.push(task.taskId);
-        return;
-      }
-      await t('retry_pending', 'recovery: restart_stage', { attempt });
-      rec.toResume.push({ taskId: task.taskId, action: 'restart_stage' });
-    };
-    const human = async (reason: string) => {
-      await t('awaiting_human_review', reason);
-      rec.needsHuman.push({ taskId: task.taskId, reason });
-    };
-
-    // completed: keep
     if (TERMINAL_TASK_STATES.includes(task.state) && !(task.state === 'accepted' && !task.pullRequest)) {
       rec.completed.push(task.taskId);
-      await store.appendEvent({ runId, type: 'task.skipped_on_resume', taskId: task.taskId, status: 'info', data: { state: task.state, fromSeq: rec.fromCheckpointSeq } });
+      await this.emit({
+        runId,
+        type: 'task.skipped_on_resume',
+        taskId: task.taskId,
+        status: 'info',
+        data: { state: task.state, fromSeq: rec.fromCheckpointSeq },
+      });
       return;
     }
-    // still waiting to run: the engine dispatches them normally
-    if (task.state === 'queued' || task.state === 'retry_pending' || task.state === 'rejected') return;
+    if (task.state === 'queued') return; // the engine dispatches it normally
+    if (task.state === 'retry_pending' || task.state === 'rejected') {
+      resume('restart_stage'); // its requeue timer died with the process
+      return;
+    }
 
-    const effective: TaskState = task.state === 'interrupted'
-      ? (task.stage === 'verify' || task.stage === 'publish' ? 'verifying' : task.stage === 'repair' ? 'running' : 'assigned')
-      : task.state;
+    const effective: TaskState =
+      task.state === 'interrupted'
+        ? task.stage === 'verify' || task.stage === 'publish'
+          ? 'verifying'
+          : task.stage === 'repair'
+            ? 'running'
+            : 'assigned'
+        : task.state;
+    if (ACTIVE.includes(task.state) || task.state === 'interrupted') {
+      interrupted.push({ taskId: task.taskId, lastState: task.state, lastStage: task.stage });
+    }
+    if (effective === 'assigned' || effective === 'running') {
+      resume('restart_stage');
+      return;
+    }
 
-    if (effective === 'assigned') {
-      await markInterrupted();
-      await restartStage(false); // nothing ran
-      return;
-    }
-    if (effective === 'running') {
-      await markInterrupted();
-      await restartStage(true);
-      return;
-    }
-    // verifying, or accepted without a persisted PR ref
+    // verifying (or interrupted in verify/publish), or accepted without a persisted PR ref
     const branch = task.workspace?.branch;
-    const pr = branch ? await this.d.findPullRequestByHead(branch) : null;
-    const prMatches = !!pr && (pr.body === undefined || pr.body.includes(prMarker(task.taskId)));
-    const verification = task.lastExecutionId ? state.verifications?.[task.lastExecutionId] : undefined;
-    const accepted = verification?.decision === 'accepted';
+    const pr = branch ? await this.findPr(branch) : null;
+    const marked = !!pr && hasMarker(pr.body, task.taskId);
+    const accepted = (await this.acceptedResult(runId, task)) !== null;
 
     if (task.state === 'accepted') {
-      // accepted but PR ref not persisted: PrService will dedupe via ledger/GitHub
-      if (pr && prMatches) {
-        await store.update(runId, (s) => { s.tasks[task.taskId]!.pullRequest = this.toRef(pr); });
-        await store.appendEvent({ runId, type: 'pr.reused', taskId: task.taskId, status: 'info', data: { number: pr.number, url: this.toRef(pr).url } });
-        rec.completed.push(task.taskId);
-      } else {
-        rec.toResume.push({ taskId: task.taskId, action: 'reconcile_pr' });
-      }
+      resume('reconcile_pr'); // PR found ⇒ link it; none ⇒ publish (PrService dedupes)
       return;
     }
+    if (pr && !marked)
+      return void human(`branch ${branch} has PR #${pr.number} without the NightGuard marker`);
+    if (pr && marked && accepted) return void resume('reconcile_pr');
+    if (pr && marked) return void human('PR exists but no accepted VerificationResult is persisted');
+    if (await this.d.workspace.patchMatches(task)) return void resume('rerun_verification');
+    resume('restart_stage');
+  }
 
-    await markInterrupted();
-    if (pr && prMatches) {
-      if (accepted) {
-        await t('accepted', 'recovery: reconcile_pr', { pullRequest: this.toRef(pr) });
-        await store.appendEvent({ runId, type: 'pr.reused', taskId: task.taskId, status: 'info', data: { number: pr.number, url: this.toRef(pr).url } });
-        rec.toResume.push({ taskId: task.taskId, action: 'reconcile_pr' });
-      } else {
-        await human('needs_human: PR exists but no accepted verification result is persisted');
+  // ------------------------------------------------------------------ apply
+  async apply(record: RecoveryRecord): Promise<void> {
+    const { runId } = record;
+    const { store } = this.d;
+    try {
+      for (const item of record.toResume) {
+        const task = await this.task(runId, item.taskId);
+        if (!task) continue;
+        if (item.action === 'restart_stage') await this.restartStage(runId, task);
+        else if (item.action === 'rerun_verification') await this.rerunVerification(runId, task);
+        else await this.reconcilePr(runId, task);
       }
-      return;
-    }
-    if (pr && !prMatches) { await human(`needs_human: branch ${branch} has PR #${pr.number} without NightGuard marker`); return; }
-    if (accepted) {
-      // verified & accepted but crashed before the state change was persisted: re-verify rather than trust
-      await t('verifying', 'recovery: rerun_verification');
-      rec.toResume.push({ taskId: task.taskId, action: 'rerun_verification' });
-      return;
-    }
-    if (await this.d.workspace.patchMatches(task)) {
-      await t('verifying', 'recovery: rerun_verification');
-      rec.toResume.push({ taskId: task.taskId, action: 'rerun_verification' });
-    } else {
-      await restartStage(true);
+      for (const h of record.needsHuman) {
+        const task = await this.task(runId, h.taskId);
+        if (!task || TERMINAL_TASK_STATES.includes(task.state)) continue;
+        await this.toInterrupted(runId, task);
+        await this.d.transition(runId, task.taskId, 'awaiting_human_review', {
+          reason: `needs_human: ${h.reason}`,
+          recovery: true,
+        });
+      }
+      const cp = await store.writeCheckpoint(runId, 'recovery_completed');
+      await store.update(runId, (s) => {
+        s.session.resumedFrom = [
+          ...(s.session.resumedFrom ?? []),
+          {
+            checkpointId: cp.ok ? cp.value.checkpointId : `${runId}#${record.fromCheckpointSeq}`,
+            at: record.recoveredAt,
+          },
+        ];
+      });
+      await this.emit({
+        runId,
+        type: 'recovery.completed',
+        status: 'succeeded',
+        data: {
+          fromSeq: record.fromCheckpointSeq,
+          outcome: record.outcome,
+          completed: record.completed,
+          toResume: record.toResume,
+          needsHuman: record.needsHuman,
+          taskIds: record.toResume.map((t) => t.taskId),
+        },
+      });
+      await atomicWrite(
+        path.join(store.runDir(runId), 'recovery', 'last-applied.json'),
+        JSON.stringify(record),
+      );
+    } catch (e) {
+      const error = toNightGuardError(e, 'RECOVERY_UNSAFE', C, 'apply', { runId });
+      await this.emit({ runId, type: 'recovery.failed', status: 'failed', error, data: {} }).catch(
+        () => undefined,
+      );
+      throw new NightGuardFailure(error);
     }
   }
 
-  private toRef(pr: PullRequestRecord): PullRequestRef {
-    return { number: pr.number, url: this.d.prUrl?.(pr.number) ?? `#${pr.number}`, head: pr.head, base: pr.base, draft: pr.draft, createdAt: pr.updatedAt, reused: true };
+  private async toInterrupted(runId: RunId, task: Task): Promise<Task> {
+    if (!ACTIVE.includes(task.state)) return task;
+    return this.d.transition(runId, task.taskId, 'interrupted', { reason: 'interrupted', recovery: true });
   }
 
-  private async readPid(runId: RunId): Promise<number | null> {
-    try { return Number((await fs.readFile(path.join(this.d.store.runDir(runId), 'pid'), 'utf8')).trim()); } catch { return null; }
+  /** Back to `queued` with the same taskId. Attempt +1, except when the interrupted work never started. */
+  private async restartStage(runId: RunId, task: Task): Promise<void> {
+    const neverStarted = task.state === 'assigned' || (task.state === 'interrupted' && task.stage === 'plan');
+    let t = await this.toInterrupted(runId, task);
+    if (t.workspace && (await this.d.workspace.exists(t.workspace))) {
+      await this.d.workspace.reset(t.workspace); // Tirion is not idempotent: always restart from baseSha
+      await this.emit({
+        runId,
+        type: 'workspace.reset',
+        taskId: t.taskId,
+        status: 'info',
+        data: { path: t.workspace.path, branch: t.workspace.branch, baseSha: t.workspace.baseSha },
+      });
+    }
+    if (t.state === 'interrupted') {
+      t = await this.d.transition(runId, t.taskId, 'retry_pending', {
+        reason: 'recovery_restart',
+        recovery: true,
+      });
+    } else if (t.state === 'rejected') {
+      if (t.attempt >= t.maxAttempts) {
+        await this.d.transition(runId, t.taskId, 'failed', { reason: 'retries_exhausted' });
+        return;
+      }
+      t = await this.d.transition(runId, t.taskId, 'retry_pending', { reason: t.stateReason ?? 'rejected' });
+    }
+    if (t.state !== 'retry_pending') return;
+    if (!neverStarted && t.attempt + 1 > t.maxAttempts) {
+      await this.d.transition(runId, t.taskId, 'failed', { reason: 'retries_exhausted' });
+      return;
+    }
+    await this.d.transition(runId, t.taskId, 'queued', { keepAttempt: neverStarted });
+  }
+
+  private async rerunVerification(runId: RunId, task: Task): Promise<void> {
+    if (!this.d.rerunVerification) {
+      await this.emit({
+        runId,
+        type: 'recovery.state_reconciled',
+        taskId: task.taskId,
+        status: 'info',
+        data: {
+          action: 'rerun_verification',
+          fallback: 'restart_stage',
+          why: 'engine has no rerunVerification hook',
+        },
+      });
+      return this.restartStage(runId, task);
+    }
+    await this.toInterrupted(runId, task);
+    await this.d.transition(runId, task.taskId, 'verifying', { recovery: true });
+    await this.d.rerunVerification(runId, task.taskId);
+  }
+
+  private async reconcilePr(runId: RunId, task: Task): Promise<void> {
+    const found = task.workspace ? await this.findPr(task.workspace.branch) : null;
+    const pr = found && hasMarker(found.body, task.taskId) ? found : null;
+    if (task.state !== 'accepted') {
+      const result = await this.acceptedResult(runId, task);
+      if (!result) {
+        await this.toInterrupted(runId, task);
+        await this.d.transition(runId, task.taskId, 'awaiting_human_review', {
+          reason: 'needs_human: accepted VerificationResult missing at apply time',
+          recovery: true,
+        });
+        return;
+      }
+      await this.toInterrupted(runId, task);
+      await this.d.transition(runId, task.taskId, 'accepted', { verification: result, recovery: true });
+    }
+    if (pr) {
+      const ref = toRef(pr, this.d.repoHtmlUrl);
+      await this.d.store.update(runId, (s) => {
+        const t = s.tasks[task.taskId];
+        if (t) t.pullRequest = ref;
+      });
+      await this.emit({
+        runId,
+        type: 'pr.reused',
+        taskId: task.taskId,
+        status: 'info',
+        data: { number: ref.number, url: ref.url },
+      });
+      return;
+    }
+    if (this.d.publishAccepted) return this.d.publishAccepted(runId, task.taskId);
+    const error = makeError(
+      'PR_CREATE_FAILED',
+      'accepted before crash; PR not created yet (no publish hook)',
+      C,
+      'apply',
+      {
+        runId,
+        taskId: task.taskId,
+      },
+    );
+    await this.d.store.update(runId, (s) => {
+      const t = s.tasks[task.taskId];
+      if (t) t.lastError = error;
+    });
+  }
+
+  // ------------------------------------------------------------------ helpers
+  private async task(runId: RunId, taskId: TaskId): Promise<Task | undefined> {
+    const s = await this.d.store.load(runId);
+    return s.ok ? s.value.tasks[taskId] : undefined;
+  }
+
+  private async acceptedResult(runId: RunId, task: Task): Promise<VerificationResult | null> {
+    if (!task.lastExecutionId) return null;
+    const r = await this.d.store.readArtifact<VerificationResult>(
+      runId,
+      verificationArtifactPath(task.lastExecutionId),
+    );
+    return r?.decision === 'accepted' && r.taskId === task.taskId ? r : null;
+  }
+
+  /** A failed lookup is not "no PR": recovery must not guess, so it fails (RECOVERY_UNSAFE via plan/apply). */
+  private async findPr(branch: string): Promise<(PullRequestRecord & { body?: string }) | null> {
+    const r = await this.d.findPullRequestByHead(branch);
+    if (!r.ok) throw new NightGuardFailure(r.error);
+    return r.value;
+  }
+
+  /** Owner pid from runs/<runId>/pid.json, else from the repository lock if it belongs to this run. */
+  private async ownerPid(runId: RunId): Promise<number | null> {
+    const j = await this.d.store.readArtifact<{ pid?: number }>(runId, 'pid.json');
+    if (typeof j?.pid === 'number' && isPidAlive(j.pid)) return j.pid;
+    if (this.d.locksDir) {
+      const s = await this.d.store.load(runId);
+      if (s.ok) {
+        const lock = await fs
+          .readFile(path.join(this.d.locksDir, `${s.value.session.repositoryId}.lock`), 'utf8')
+          .then((t) => JSON.parse(t) as { pid?: number; runId?: string })
+          .catch(() => null);
+        if (lock && typeof lock.pid === 'number' && (lock.runId === undefined || lock.runId === runId))
+          return lock.pid;
+      }
+    }
+    return typeof j?.pid === 'number' ? j.pid : null;
   }
 
   /**
-   * Loads state.json and validates it against the latest checkpoint + events after it.
-   * Falls back to the checkpoint snapshot (+ replayed task.state_changed events) on corruption or mismatch.
+   * doc 03 §5 step 1. state.json is persisted before `task.state_changed` is emitted (§9 D7), so a valid
+   * state.json may lead the log by one transition: it is authoritative, differences are logged. Only a corrupt
+   * state.json falls back to the checkpoint snapshot + replayed task.state_changed events.
    */
-  private async loadReconciled(runId: RunId): Promise<Result<{ state: RunState; checkpoint: Checkpoint | null }>> {
+  private async loadReconciled(runId: RunId): Promise<Result<{ state: RunState; fromSeq: number }>> {
     const { store } = this.d;
     store.forget(runId);
     const loaded = await store.load(runId);
-    const checkpoint = await store.latestCheckpoint(runId);
+    const stored = await store.latestStoredCheckpoint(runId);
+    const fromSeq = stored?.checkpoint.seq ?? 0;
     if (loaded.ok) {
-      if (!checkpoint) return ok({ state: loaded.value, checkpoint });
-      const replayed = await this.replay(runId, checkpoint, null);
-      const mismatch = replayed && Object.entries(replayed).filter(([id, st]) => loaded.value.tasks[id] && loaded.value.tasks[id]!.state !== st);
-      // state.json is persisted before task.state_changed is emitted (§9), so it may lead the log by one
-      // transition. A valid state.json is authoritative; differences are recorded as evidence only.
-      if (mismatch && mismatch.length) {
-        await store.appendEvent({ runId, type: 'recovery.state_reconciled', status: 'info', data: { fromSeq: checkpoint.seq, reason: 'state_ahead_of_events', tasks: Object.fromEntries(mismatch) } });
+      if (stored) {
+        const replayed = await this.replay(runId, stored.checkpoint.lastEventSeq);
+        const behind = Object.entries(replayed).filter(
+          ([id, st]) => loaded.value.tasks[id] && loaded.value.tasks[id]!.state !== st,
+        );
+        if (behind.length) {
+          await this.emit({
+            runId,
+            type: 'recovery.state_reconciled',
+            status: 'info',
+            data: { fromSeq, reason: 'state_ahead_of_events', tasks: Object.fromEntries(behind) },
+          });
+        }
       }
-      return ok({ state: loaded.value, checkpoint });
-    } else if (loaded.error.code === 'STATE_INCOMPATIBLE' || loaded.error.code === 'RUN_NOT_FOUND' || !checkpoint) {
-      return loaded.error.code === 'STATE_CORRUPT'
-        ? err(ngError('RECOVERY_UNSAFE', 'state', `state.json is corrupt and no valid checkpoint exists: ${loaded.error.message}`, { component: COMPONENT, operation: 'plan', runId }))
-        : err(loaded.error);
+      return ok({ state: loaded.value, fromSeq });
     }
-    if (!checkpoint) return err(ngError('RECOVERY_UNSAFE', 'state', 'no valid checkpoint', { component: COMPONENT, operation: 'plan', runId }));
-    const cp = await store.readCheckpoint(runId, checkpoint.seq);
-    const snap = cp ? await store.readStateFile(path.join(store.checkpointsDir(runId), `${checkpoint.seq}.state.json`), runId) : null;
-    if (!snap || !snap.ok) return err(ngError('RECOVERY_UNSAFE', 'state', `checkpoint ${checkpoint.checkpointId} snapshot unreadable`, { component: COMPONENT, operation: 'plan', runId }));
+    if (loaded.error.code !== 'STATE_CORRUPT') return fail(loaded.error);
+    if (!stored) {
+      return fail(
+        makeError(
+          'RECOVERY_UNSAFE',
+          `state.json is corrupt and no valid checkpoint exists: ${loaded.error.message}`,
+          C,
+          'plan',
+          {
+            runId,
+          },
+        ),
+      );
+    }
+    const snap = await store.readStateFile(
+      path.join(store.checkpointsDir(runId), `${fromSeq}.state.json`),
+      runId,
+    );
+    if (!snap.ok) {
+      return fail(
+        makeError('RECOVERY_UNSAFE', `checkpoint ${runId}#${fromSeq} snapshot unreadable`, C, 'plan', {
+          runId,
+        }),
+      );
+    }
     const state = snap.value;
-    const replayed = await this.replay(runId, checkpoint, state);
-    for (const [id, st] of Object.entries(replayed ?? {})) if (state.tasks[id]) state.tasks[id]!.state = st;
+    for (const [id, st] of Object.entries(await this.replay(runId, stored.checkpoint.lastEventSeq))) {
+      if (state.tasks[id]) state.tasks[id]!.state = st;
+    }
     await atomicWrite(path.join(store.runDir(runId), 'state.json'), JSON.stringify(state, null, 2));
     store.forget(runId);
-    await store.load(runId);
-    await store.appendEvent({ runId, type: 'recovery.state_reconciled', status: 'info', data: { fromSeq: checkpoint.seq, reason: loaded.ok ? 'state_event_mismatch' : loaded.error.code } });
-    return ok({ state, checkpoint });
+    const reloaded = await store.load(runId);
+    if (!reloaded.ok) return fail(reloaded.error);
+    await this.emit({
+      runId,
+      type: 'recovery.state_reconciled',
+      status: 'info',
+      data: { fromSeq, reason: 'STATE_CORRUPT' },
+    });
+    return ok({ state: reloaded.value, fromSeq });
   }
 
-  /** Final task states implied by task.state_changed events after the checkpoint. */
-  private async replay(runId: RunId, cp: Checkpoint, _base: RunState | null): Promise<Record<TaskId, TaskState> | null> {
+  /** Final task states implied by task.state_changed events after `afterSeq`. */
+  private async replay(runId: RunId, afterSeq: number): Promise<Record<TaskId, TaskState>> {
     const out: Record<TaskId, TaskState> = {};
-    let any = false;
-    for await (const ev of this.d.store.readEvents(runId, { afterSeq: cp.lastEventSeq })) {
-      if (ev.type === 'task.state_changed' && ev.taskId && typeof ev.data.to === 'string') { out[ev.taskId] = ev.data.to as TaskState; any = true; }
+    for await (const ev of this.d.store.readEvents(runId, { afterSeq })) {
+      if (ev.type === 'task.state_changed' && ev.taskId && typeof ev.data.to === 'string') {
+        out[ev.taskId] = ev.data.to as TaskState;
+      }
     }
-    return any ? out : null;
+    return out;
   }
+}
+
+const recordPath = (r: RecoveryRecord): string => `recovery/${r.recoveredAt.replace(/[:.]/g, '-')}.json`;
+
+function toRef(pr: PullRequestRecord, repoHtmlUrl: string): PullRequestRef {
+  return {
+    number: pr.number,
+    url: prUrl(repoHtmlUrl, pr.number),
+    head: pr.head,
+    base: pr.base,
+    draft: pr.draft,
+    createdAt: pr.updatedAt,
+    reused: true,
+  };
 }

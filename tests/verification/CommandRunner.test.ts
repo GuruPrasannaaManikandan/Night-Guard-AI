@@ -1,11 +1,17 @@
 import { promises as fs } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { ExecaCommandRunner, minimalEnv, parseCommand } from '../../src/verification/CommandRunner.js';
-import { tmpDir } from '../helpers/fixtures.js';
+import { NodeCommandRunner, minimalEnv, parseCommand } from '../../src/verification/CommandRunner.js';
+import { tmpDir } from '../helpers/deeraj.js';
 
 const node = process.execPath;
 const run = (code: string, o: { timeoutSec?: number; cap?: number } = {}) =>
-  new ExecaCommandRunner(o.cap, 500).run({ id: 'c', argv: [node, '-e', code], cwd: process.cwd(), timeoutSec: o.timeoutSec ?? 30, logDir: tmpDir() });
+  new NodeCommandRunner(o.cap, 500).run({
+    id: 'c',
+    argv: [node, '-e', code],
+    cwd: process.cwd(),
+    timeoutSec: o.timeoutSec ?? 30,
+    logDir: tmpDir(),
+  });
 
 describe('CommandRunner (F54, F78)', () => {
   it('captures exit codes and output to files', async () => {
@@ -26,8 +32,9 @@ describe('CommandRunner (F54, F78)', () => {
     expect(out.length).toBeLessThan(1200);
     expect(out).toContain('truncated');
   });
-  it('rejects shell metacharacters with CONFIG_INVALID', () => {
-    for (const c of ['npm test; rm -rf /', 'a | b', 'a && b', 'a > f', 'echo $HOME', 'echo `id`']) expect(() => parseCommand(c)).toThrow(/CONFIG_INVALID/);
+  it('rejects shell metacharacters with CONFIG_INVALID; parses quotes', () => {
+    for (const c of ['npm test; rm -rf /', 'a | b', 'a && b', 'a > f', 'echo $HOME', 'echo `id`'])
+      expect(() => parseCommand(c)).toThrow(/CONFIG_INVALID/);
     expect(parseCommand('npm run "build all"')).toEqual(['npm', 'run', 'build all']);
   });
   it('never forwards tokens to children', async () => {

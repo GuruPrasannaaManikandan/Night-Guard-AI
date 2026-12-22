@@ -1,0 +1,7 @@
+# spikes/omega-subagent.ts — 2026-12-21T16:05:37Z
+# host: MINGW64_NT-10.0-26300 node v22.14.0 @future-agi/omega-core 1.9.0
+# command: node --experimental-strip-types --no-warnings spikes/omega-subagent.ts
+success {"status":"succeeded","exitCode":0,"timedOut":false,"stdout":"got:task for success","stderr":""}
+failure {"status":"failed","exitCode":1,"timedOut":false,"stdout":"","stderr":"boom"}
+timeout {"status":"timed_out","exitCode":1,"timedOut":true,"stdout":"","stderr":""}
+# exit 0

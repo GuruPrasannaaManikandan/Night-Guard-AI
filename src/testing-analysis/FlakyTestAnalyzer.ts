@@ -1,10 +1,19 @@
-import { ngError, NightGuardException } from '../contracts/common.js';
+import { makeError, NightGuardFailure } from '../core/errors.js';
 import type { CheckContext } from '../verification/BuildVerifier.js';
 import { testId, type TestRunResult } from '../verification/testOutput.js';
 
 export const FLAKY_HARD_MAX_RERUNS = 20;
-export interface FlakyConfig { maxReruns: number; minRuns: number; }
-export interface FlakinessVerdict { testId: string; passes: number; failures: number; total: number; verdict: 'stable_pass' | 'stable_fail' | 'flaky' | 'insufficient_evidence'; }
+export interface FlakyConfig {
+  maxReruns: number;
+  minRuns: number;
+}
+export interface FlakinessVerdict {
+  testId: string;
+  passes: number;
+  failures: number;
+  total: number;
+  verdict: 'stable_pass' | 'stable_fail' | 'flaky' | 'insufficient_evidence';
+}
 
 /** Runs the test command once; supplied by TestVerifier.run. */
 export type RunTests = (id: string) => Promise<TestRunResult>;
@@ -22,17 +31,36 @@ export class FlakyTestAnalyzer {
   }
 
   /** F25 — exactly `limit` executions, each with its own executionId. */
-  async rerun(run: RunTests, ctx: Pick<CheckContext, 'executionId'>, limit = this.cfg.maxReruns): Promise<TestRunResult[]> {
+  async rerun(
+    run: RunTests,
+    ctx: Pick<CheckContext, 'executionId'>,
+    limit = this.cfg.maxReruns,
+  ): Promise<TestRunResult[]> {
     const n = Math.min(Math.max(0, limit), FLAKY_HARD_MAX_RERUNS);
     if (limit > FLAKY_HARD_MAX_RERUNS) {
-      throw new NightGuardException(ngError('RETRY_LIMIT_EXCEEDED', 'state', `rerun limit ${limit} exceeds hard max ${FLAKY_HARD_MAX_RERUNS}`, { component: 'testing-analysis/FlakyTestAnalyzer', operation: 'rerun' }));
+      throw new NightGuardFailure(
+        makeError(
+          'RETRY_LIMIT_EXCEEDED',
+          `rerun limit ${limit} exceeds hard max ${FLAKY_HARD_MAX_RERUNS}`,
+          'testing-analysis/FlakyTestAnalyzer',
+          'rerun',
+        ),
+      );
     }
     const out: TestRunResult[] = [];
     for (let i = 1; i <= n; i++) {
       const r = await run(`rerun-${i}`);
       out.push({ ...r, executionId: `${ctx.executionId}:rerun-${i}` });
     }
-    if (out.length !== n) throw new NightGuardException(ngError('RETRY_LIMIT_EXCEEDED', 'state', 'rerun counter mismatch', { component: 'testing-analysis/FlakyTestAnalyzer', operation: 'rerun' }));
+    if (out.length !== n)
+      throw new NightGuardFailure(
+        makeError(
+          'RETRY_LIMIT_EXCEEDED',
+          'rerun counter mismatch',
+          'testing-analysis/FlakyTestAnalyzer',
+          'rerun',
+        ),
+      );
     return out;
   }
 
@@ -40,14 +68,22 @@ export class FlakyTestAnalyzer {
   analyse(testIds: string[], runs: TestRunResult[]): FlakinessVerdict[] {
     const valid = runs.filter((r) => r.runnerStatus === 'ok');
     return testIds.map((id) => {
-      let passes = 0, failures = 0;
+      let passes = 0,
+        failures = 0;
       for (const r of valid) {
         const t = r.tests.find((x) => testId(x) === id);
-        if (t?.status === 'passed') passes++; else if (t?.status === 'failed') failures++;
+        if (t?.status === 'passed') passes++;
+        else if (t?.status === 'failed') failures++;
       }
       const total = passes + failures;
-      const verdict: FlakinessVerdict['verdict'] = total < this.cfg.minRuns ? 'insufficient_evidence'
-        : passes > 0 && failures > 0 ? 'flaky' : failures === 0 ? 'stable_pass' : 'stable_fail';
+      const verdict: FlakinessVerdict['verdict'] =
+        total < this.cfg.minRuns
+          ? 'insufficient_evidence'
+          : passes > 0 && failures > 0
+            ? 'flaky'
+            : failures === 0
+              ? 'stable_pass'
+              : 'stable_fail';
       return { testId: id, passes, failures, total, verdict };
     });
   }

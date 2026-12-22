@@ -1,22 +1,32 @@
-import type { ErrorCode } from './errors.js';
-export type { ErrorCode } from './errors.js';
+/**
+ * Shared primitives and the error model — INTEGRATION_MATRIX §7.1.
+ * Rule: src/contracts imports nothing from NightGuard outside src/contracts (§3.4 rule 1).
+ *
+ * Review-package decisions applied here (recommended option, pending four-way confirmation):
+ *   D1 — DiscoveryTaskId / WorkItemId for scout and planner messages.
+ */
+import type { ErrorCategory, ErrorCode } from './errors.js';
+export type { ErrorCategory } from './errors.js';
 
-export type ISODateTime = string;
-export type RunId = string;
-export type TaskId = string;
+export type ISODateTime = string; // ISO-8601 UTC with milliseconds and 'Z'
+export type RunId = string; // ng-YYYYMMDD-HHMMSS-xxxxxx
+export type TaskId = string; // t-<16 hex>
+/** D1: run-scoped id of one discovery cycle (scout + planner). `dt-<runId>-<cycle, 3 digits>`. Never a Task. */
+export type DiscoveryTaskId = string;
+/** D1: what an AgentMessage / ExecutionEvent may be about: a real task or a discovery cycle. */
+export type WorkItemId = TaskId | DiscoveryTaskId;
+export type TaskKind = 'sonar_issue' | 'pr_failure' | 'flaky_test' | 'dependency_update';
 export type AgentId = 'scout' | 'planner' | 'repair' | 'verifier' | 'reporter';
+export const AGENT_IDS: readonly AgentId[] = ['scout', 'planner', 'repair', 'verifier', 'reporter'];
+
 export type DataStatus = 'available' | 'unavailable' | 'not_configured' | 'not_attempted';
-export type ErrorCategory =
-  | 'config' | 'auth' | 'permission' | 'not_found' | 'rate_limit' | 'network'
-  | 'external_service' | 'invalid_input' | 'timeout' | 'interrupted'
-  | 'state' | 'safety' | 'internal';
 
 export interface NightGuardError {
   code: ErrorCode;
   category: ErrorCategory;
-  message: string;
-  component: string;
-  operation: string;
+  message: string; // human readable, already redacted
+  component: string; // e.g. 'integrations/sonarqube'
+  operation: string; // e.g. 'issues.search'
   retryable: boolean;
   runId?: RunId;
   taskId?: TaskId;
@@ -25,19 +35,5 @@ export interface NightGuardError {
   occurredAt: ISODateTime;
 }
 
+/** Result type used by every public module method that can fail expectedly. */
 export type Result<T> = { ok: true; value: T } | { ok: false; error: NightGuardError };
-
-export const ok = <T>(value: T): Result<T> => ({ ok: true, value });
-export const err = <T = never>(error: NightGuardError): Result<T> => ({ ok: false, error });
-
-export function ngError(
-  code: ErrorCode, category: ErrorCategory, message: string,
-  o: { component: string; operation: string; retryable?: boolean } & Partial<Omit<NightGuardError, 'code' | 'category' | 'message'>>,
-): NightGuardError {
-  return { retryable: false, occurredAt: new Date().toISOString(), ...o, code, category, message };
-}
-
-/** Thrown variant for code paths that cannot return Result (e.g. StateStore.update). */
-export class NightGuardException extends Error {
-  constructor(public readonly error: NightGuardError) { super(`${error.code}: ${error.message}`); }
-}

@@ -1,42 +1,73 @@
+/**
+ * F66 — task dedup keyed by the deterministic taskId (doc 03 §4). Emits `task.created` / `task.deduplicated`
+ * (matrix §8): the engine does not emit them.
+ */
 import type { RunId, TaskId } from '../contracts/common.js';
+import type { EventBus } from '../contracts/events.js';
+import type { StateStore } from '../contracts/persistence.js';
 import type { Task, TaskState } from '../contracts/tasks.js';
-import type { FileStateStore } from './FileStateStore.js';
 
-export interface DedupDecision { taskId: TaskId; action: 'created' | 'linked_existing' | 'skipped_completed'; existingState?: TaskState; existingRunId?: RunId; }
-export interface TaskRegistry { upsert(runId: RunId, candidate: Task): Promise<DedupDecision>; }
+export interface DedupDecision {
+  taskId: TaskId;
+  action: 'created' | 'linked_existing' | 'skipped_completed';
+  existingState?: TaskState;
+}
+export interface TaskRegistry {
+  upsert(runId: RunId, candidate: Task): Promise<DedupDecision>;
+}
 
 export interface TaskRegistryDeps {
-  store: FileStateStore;
-  /** Is the PR still open? Default: trust the persisted ref (open unless proven otherwise). */
+  store: Pick<StateStore, 'load' | 'update' | 'listRuns'>;
+  bus: Pick<EventBus, 'emit'>;
+  /** Is the PR still open? Default: trust the persisted ref. Wire to GitHubAdapter for a live check. */
   isPullRequestOpen?: (task: Task) => Promise<boolean>;
 }
 
-/** F66 — dedup keyed by the deterministic taskId. */
 export class FileTaskRegistry implements TaskRegistry {
-  constructor(private readonly deps: TaskRegistryDeps) {}
+  constructor(private readonly d: TaskRegistryDeps) {}
 
   async upsert(runId: RunId, candidate: Task): Promise<DedupDecision> {
-    const { store } = this.deps;
-    const loaded = await store.load(runId);
+    const loaded = await this.d.store.load(runId);
     if (!loaded.ok) throw new Error(loaded.error.message);
     const existing = loaded.value.tasks[candidate.taskId];
     if (existing) {
-      const d: DedupDecision = { taskId: candidate.taskId, action: 'linked_existing', existingState: existing.state };
-      await store.appendEvent({ runId, type: 'task.deduplicated', taskId: candidate.taskId, status: 'info', data: { issueId: candidate.issueId, action: d.action, existingState: existing.state } });
-      return d;
+      await this.emit(runId, candidate, 'task.deduplicated', 'linked_existing', {
+        existingState: existing.state,
+      });
+      return { taskId: candidate.taskId, action: 'linked_existing', existingState: existing.state };
     }
-    for (const r of await store.listRuns()) {
+    for (const r of await this.d.store.listRuns()) {
       if (r.runId === runId) continue;
-      const other = await store.load(r.runId);
+      const other = await this.d.store.load(r.runId);
       const t = other.ok ? other.value.tasks[candidate.taskId] : undefined;
-      if (t && t.state === 'accepted' && t.pullRequest && (await (this.deps.isPullRequestOpen?.(t) ?? Promise.resolve(true)))) {
-        const d: DedupDecision = { taskId: candidate.taskId, action: 'skipped_completed', existingState: t.state, existingRunId: r.runId };
-        await store.appendEvent({ runId, type: 'task.deduplicated', taskId: candidate.taskId, status: 'info', data: { issueId: candidate.issueId, action: d.action, existingRunId: r.runId, pr: t.pullRequest.number } });
-        return d;
+      if (t?.state === 'accepted' && t.pullRequest && (await (this.d.isPullRequestOpen?.(t) ?? true))) {
+        await this.emit(runId, candidate, 'task.deduplicated', 'skipped_completed', {
+          existingRunId: r.runId,
+          pr: t.pullRequest.number,
+        });
+        return { taskId: candidate.taskId, action: 'skipped_completed', existingState: t.state };
       }
     }
-    await store.update(runId, (s) => { s.tasks[candidate.taskId] = { ...candidate, runId }; });
-    await store.appendEvent({ runId, type: 'task.created', taskId: candidate.taskId, status: 'info', data: { issueId: candidate.issueId, action: 'created' } });
+    await this.d.store.update(runId, (s) => {
+      s.tasks[candidate.taskId] = { ...candidate, runId };
+    });
+    await this.emit(runId, candidate, 'task.created', 'created', {});
     return { taskId: candidate.taskId, action: 'created' };
+  }
+
+  private async emit(
+    runId: RunId,
+    t: Task,
+    type: 'task.created' | 'task.deduplicated',
+    action: DedupDecision['action'],
+    extra: Record<string, unknown>,
+  ): Promise<void> {
+    await this.d.bus.emit({
+      runId,
+      type,
+      taskId: t.taskId,
+      status: 'info',
+      data: { issueId: t.issueId, action, ...extra },
+    });
   }
 }

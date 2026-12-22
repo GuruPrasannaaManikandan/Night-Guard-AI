@@ -1,0 +1,8 @@
+# spikes/omega-durable.ts — 2026-12-21T16:05:40Z
+# host: MINGW64_NT-10.0-26300 node v22.14.0 @future-agi/omega-core 1.9.0
+# command: node --experimental-strip-types --no-warnings spikes/omega-durable.ts
+submitted durable_run_12c566bc-8a17-4769-99a3-c7c61fb0f39a queued
+dispatched succeeded "one task accepted" error= 
+tool calls [{"runId":"ng-x","callId":"c1"}]
+store header omega-encrypted-store v2 aes-256-gcm
+# exit 0

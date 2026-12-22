@@ -1,0 +1,14 @@
+
+ RUN  v5.1.2 G:/NightGuard/ng-integrate
+
+ ✓ tests/crash/engine.crash.test.ts > engine killed at a critical point, then resumed in a new process > killed at assigned 44075ms
+ ✓ tests/crash/engine.crash.test.ts > engine killed at a critical point, then resumed in a new process > killed at running 42808ms
+ ✓ tests/crash/engine.crash.test.ts > engine killed at a critical point, then resumed in a new process > killed at verifying 47565ms
+ ✓ tests/crash/engine.crash.test.ts > engine killed at a critical point, then resumed in a new process > killed at accepted 42135ms
+ ✓ tests/crash/engine.crash.test.ts > engine killed at a critical point, then resumed in a new process > killed at pr-created 40542ms
+
+ Test Files  1 passed (1)
+      Tests  5 passed (5)
+   Start at  16:19:40
+   Duration  218.47s (tests 100%)
+
