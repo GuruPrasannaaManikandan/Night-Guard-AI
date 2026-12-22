@@ -26,12 +26,19 @@ export interface WorkspaceManager {
   create(task: Task, baseSha: string): Promise<Result<Workspace>>;
   reset(ws: Workspace): Promise<void>;
   verifyIsolation(ws: Workspace, before: BranchInfo): Promise<VerificationEvidence['isolation']>;
-  commit(ws: Workspace, task: Task, msg: string): Promise<string>;
+  /** Refuses (ISOLATION_FAILED) when the worktree is no longer at `acceptedRevision`. */
+  commit(ws: Workspace, task: Task, msg: string, acceptedRevision?: string): Promise<string>;
   push(ws: Workspace): Promise<Result<void>>;
   remove(ws: Workspace): Promise<void>;
 }
 export interface VerificationPipeline {
-  verify(execution: RepairExecution, plan: RepairPlan, ws: Workspace): Promise<VerificationResult>;
+  /** Rejects when `signal` aborts, after ending the command that was running. */
+  verify(
+    execution: RepairExecution,
+    plan: RepairPlan,
+    ws: Workspace,
+    signal?: AbortSignal,
+  ): Promise<VerificationResult>;
 }
 export interface PrService {
   createForAcceptedTask(task: Task, result: VerificationResult): Promise<Result<PullRequestRef>>;

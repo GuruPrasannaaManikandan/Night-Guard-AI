@@ -7,6 +7,17 @@ import type { NightGuardConfig } from '../contracts/config.js';
 import { HARD_CAPS } from '../contracts/config.js';
 import type { ExecutionLimits, RunOptions } from '../contracts/orchestration.js';
 
+const SCANNER_TIMEOUT_SEC = 900; // SonarAnalysis default (doc 03 §2.3)
+
+/**
+ * The longest one verification can take when every step uses its own limit: install, build and tests, install
+ * and tests again for the baseline, the scan with its pull-request fallback, and the quality gate poll.
+ * It only stops a verification that hangs; each step is stopped by its own limit first.
+ */
+function verificationTimeout(commandSec: number, qualityGateSec: number): number {
+  return 5 * commandSec + 2 * SCANNER_TIMEOUT_SEC + qualityGateSec;
+}
+
 export const DEFAULT_LIMITS: ExecutionLimits = {
   maxConcurrentTasks: 1,
   maxTasksPerRun: 20,
@@ -16,6 +27,7 @@ export const DEFAULT_LIMITS: ExecutionLimits = {
   stopWhenIdle: true,
   tirionTimeoutSec: 900,
   commandTimeoutSec: 600,
+  verificationTimeoutSec: verificationTimeout(600, 900),
   omegaMaxRunDurationMs: 600_000,
   maxHandoffs: 1,
 };
@@ -31,6 +43,7 @@ export function resolveLimits(
 ): ExecutionLimits {
   const l = cfg?.limits;
   const d = DEFAULT_LIMITS;
+  const commandTimeoutSec = clamp(cfg?.verification?.commandTimeoutSec, 10, 3600, d.commandTimeoutSec);
   return {
     maxConcurrentTasks: clamp(l?.maxConcurrentTasks, 1, HARD_CAPS.maxConcurrentTasks, d.maxConcurrentTasks),
     maxTasksPerRun: clamp(
@@ -54,7 +67,11 @@ export function resolveLimits(
     ),
     stopWhenIdle: l?.stopWhenIdle ?? d.stopWhenIdle,
     tirionTimeoutSec: clamp(cfg?.tirion?.timeoutSec, 30, HARD_CAPS.tirionTimeoutSec, d.tirionTimeoutSec),
-    commandTimeoutSec: clamp(cfg?.verification?.commandTimeoutSec, 10, 3600, d.commandTimeoutSec),
+    commandTimeoutSec,
+    verificationTimeoutSec: verificationTimeout(
+      commandTimeoutSec,
+      clamp(cfg?.verification?.qualityGateTimeoutSec, 10, 3600, 900),
+    ),
     omegaMaxRunDurationMs: clamp(cfg?.omega?.maxRunDurationMs, 1_000, 3_600_000, d.omegaMaxRunDurationMs),
     maxHandoffs: 1, // doc 01 §4.6: scout → planner only
   };

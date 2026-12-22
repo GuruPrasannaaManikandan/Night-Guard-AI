@@ -35,7 +35,7 @@ import type {
   VerificationPipeline,
 } from '../orchestration/ports.js';
 import type { AgentTool, AgentToolset } from '../runtime/omega.js';
-import { currentScope, lastOutput, record } from './scope.js';
+import { currentScope, lastOutput, record, trackTool } from './scope.js';
 
 export interface ToolServices {
   repository: RepositoryAdapter;
@@ -86,8 +86,7 @@ const EMPTY = { type: 'object', properties: {}, additionalProperties: true } as 
 function guard(name: string, fn: () => Promise<unknown>): AgentTool['execute'] {
   return async () => {
     try {
-      const out = await fn();
-      return out;
+      return await trackTool(fn());
     } catch (err) {
       const msg =
         err instanceof NightGuardFailure ? err.message : err instanceof Error ? err.message : String(err);
@@ -246,7 +245,12 @@ export function buildToolset(s: ToolServices): AgentToolset {
       // stores its result under the id it is given, and PrService and recovery read it by the id the engine
       // records on the task (`lastExecutionId`), so it must not get the repair's id (proposal C21).
       const execution: RepairExecution = { ...inp.execution, executionId: scope.executionId };
-      const result: VerificationResult = await s.verification.verify(execution, inp.plan, inp.workspace);
+      const result: VerificationResult = await s.verification.verify(
+        execution,
+        inp.plan,
+        inp.workspace,
+        scope.signal,
+      );
       record('run_verification', true, result);
       return { ok: true, decision: result.decision, reasons: result.reasons };
     }),

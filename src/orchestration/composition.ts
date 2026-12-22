@@ -130,7 +130,12 @@ export async function prepareRun(input: PrepareRunInput): Promise<Result<Prepare
           onSession: (id) => subagentSessions.add(id),
         },
       ),
-      verify: new VerifyStage(runtime, { maxRunDurationMs: limits.omegaMaxRunDurationMs, activity }),
+      verify: new VerifyStage(runtime, {
+        // the verifier's own model calls on top of the pipeline it runs
+        maxRunDurationMs: limits.verificationTimeoutSec * 1000 + limits.omegaMaxRunDurationMs,
+        limit: 'verificationTimeoutSec',
+        activity,
+      }),
       publish: new PublishStage({ workspaces: services.workspaces, prs: services.prs }),
       report: new ReportStage(runtime, { maxRunDurationMs: limits.omegaMaxRunDurationMs, activity }),
     },
