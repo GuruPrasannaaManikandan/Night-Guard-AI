@@ -240,8 +240,13 @@ export function buildToolset(s: ToolServices): AgentToolset {
       'Run the fixed verification pipeline (build, tests, regression, analysis, quality gate, issue check).',
     inputSchema: EMPTY,
     execute: guard('run_verification', async () => {
-      const inp = currentScope().inputs as unknown as VerifyInputs;
-      const result: VerificationResult = await s.verification.verify(inp.execution, inp.plan, inp.workspace);
+      const scope = currentScope();
+      const inp = scope.inputs as unknown as VerifyInputs;
+      // The verification has its own execution id (matrix §6.1, `x-<taskId>-<attempt>-verify`). The pipeline
+      // stores its result under the id it is given, and PrService and recovery read it by the id the engine
+      // records on the task (`lastExecutionId`), so it must not get the repair's id (proposal C21).
+      const execution: RepairExecution = { ...inp.execution, executionId: scope.executionId };
+      const result: VerificationResult = await s.verification.verify(execution, inp.plan, inp.workspace);
       record('run_verification', true, result);
       return { ok: true, decision: result.decision, reasons: result.reasons };
     }),

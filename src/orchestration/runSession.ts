@@ -8,7 +8,8 @@
  *   Scheduler.waitUntil    (--start-at; session.scheduled)
  *   prepareRun             (real Omega init)          failure ⇒ SessionManager.failToStart, exit 3
  *   Heartbeat              (started before the engine, always stopped)
- *   WorkflowEngine.start   (completed ⇒ 0, stopped ⇒ 0 (doc 01 §4.8), failed ⇒ 1)
+ *   WorkflowEngine.start   (completed ⇒ 0, stopped ⇒ 0 (doc 01 §4.8), failed ⇒ 1; also 1 when an accepted
+ *                           repair has no pull request: `unpublished` names the tasks, C23)
  *   finally                heartbeat stopped, signal handlers removed, lock released
  *
  * Exit codes follow doc 04 §4.1 (the CLI may override them). The session never stays `starting` or
@@ -233,7 +234,7 @@ async function drive(
     return {
       ...out,
       runId,
-      exitCode: out.state !== 'failed' ? 0 : error ? mode.exitCode(error) : 1,
+      exitCode: out.state !== 'failed' ? (out.unpublished ? 1 : 0) : error ? mode.exitCode(error) : 1,
       ...(error ? { error } : {}),
     };
   } catch (err) {

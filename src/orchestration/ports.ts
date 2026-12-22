@@ -9,25 +9,12 @@
  *                                          Prioritiser, RepairPlanner)
  *   Agneay  — doc 04 §2, §5              (RepositoryAdapter, RepositoryScanner, BranchDetector, Redactor)
  */
-import type { NightGuardError, Result, RunId, TaskId } from '../contracts/common.js';
-import type {
-  MaintenanceIssue,
-  PlanInput,
-  PrioritisedIssue,
-  RepairPlan,
-  RetrievalMeta,
-  RiskAssessment,
-} from '../contracts/maintenance.js';
-import type { RepairExecution, TirionResult } from '../contracts/repair.js';
+import type { Result, RunId } from '../contracts/common.js';
+import type { RepairPlan } from '../contracts/maintenance.js';
+import type { RepairExecution } from '../contracts/repair.js';
 import type { BranchInfo, RepositoryContext, ScanResult } from '../contracts/repository.js';
-import type { Task, TaskState } from '../contracts/tasks.js';
-import type {
-  AnalysisResult,
-  IssueResolutionCheck,
-  PullRequestRef,
-  VerificationEvidence,
-  VerificationResult,
-} from '../contracts/verification.js';
+import type { Task } from '../contracts/tasks.js';
+import type { PullRequestRef, VerificationEvidence, VerificationResult } from '../contracts/verification.js';
 import type { Workspace } from '../contracts/workspace.js';
 import type { MorningReport } from '../contracts/report.js';
 
@@ -50,58 +37,10 @@ export interface PrService {
   createForAcceptedTask(task: Task, result: VerificationResult): Promise<Result<PullRequestRef>>;
 }
 
-// ---- Chetan (doc 02) ----
-export interface RepairPrompt {
-  promptId: string;
-  taskId: TaskId;
-  templateVersion: 'repair.v1';
-  text: string;
-  sha256: string;
-  path: string;
-}
-export interface TirionInvocation {
-  executionId: string;
-  taskId: TaskId;
-  runId: RunId;
-  attempt: number;
-  workspace: Workspace;
-  prompt: RepairPrompt;
-  timeoutSec: number;
-}
-export interface TirionAdapter {
-  preflight(): Promise<Result<{ version: string; authConfigured: boolean }>>;
-  buildArgs(inv: TirionInvocation): { command: string; args: string[]; stdin: string; resultFile: string };
-  parseResult(resultFile: string, exitCode: number | null, stderr: string): TirionResult;
-  mapExit(r: TirionResult): { error?: NightGuardError; nextState: TaskState };
-}
-export interface RepairService {
-  prepare(
-    plan: RepairPlan,
-    ws: Workspace,
-    attempt: number,
-  ): Promise<Result<{ prompt: RepairPrompt; invocation: TirionInvocation }>>;
-  complete(
-    inv: TirionInvocation,
-    supervisorResult: { status: string; exitCode: number | null; stderr: string },
-  ): Promise<RepairExecution>;
-  checkIssueResolved(
-    plan: RepairPlan,
-    ws: Workspace,
-    analysis: AnalysisResult,
-  ): Promise<IssueResolutionCheck>;
-}
-export interface IssueService {
-  discover(opts: { branch?: string }): Promise<Result<{ issues: MaintenanceIssue[]; meta: RetrievalMeta }>>;
-}
-export interface RiskAssessor {
-  assess(issue: MaintenanceIssue, scan: ScanResult): RiskAssessment;
-}
-export interface Prioritiser {
-  prioritise(items: { issue: MaintenanceIssue; risk: RiskAssessment }[]): PrioritisedIssue[];
-}
-export interface RepairPlanner {
-  plan(input: PlanInput): Result<{ plan: RepairPlan; task: Task }>;
-}
+// ---- Chetan (doc 02): declared by the owning modules ----
+export type { RepairPrompt, TirionAdapter, TirionInvocation } from '../integrations/tirion/types.js';
+export type { RepairService } from '../repair/types.js';
+export type { IssueService, Prioritiser, RepairPlanner, RiskAssessor } from '../maintenance/types.js';
 
 // ---- Agneay (doc 04) ----
 export interface RepositoryAdapter {

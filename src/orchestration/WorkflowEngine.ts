@@ -77,6 +77,8 @@ export interface WorkflowEngineDeps {
 export type EngineOutcome = {
   state: Extract<SessionState, 'completed' | 'stopped' | 'failed'>;
   reason: string;
+  /** Accepted tasks that have no pull request (C23). Absent when every accepted repair was published. */
+  unpublished?: TaskId[];
 };
 
 export class WorkflowEngine {
@@ -1172,6 +1174,11 @@ export class WorkflowEngine {
     }
     const final = await this.load();
     const counts = this.counts(final);
+    // C23: a verified repair without a pull request is not a clean success, even though the run completed.
+    const unpublished = Object.values(final.tasks)
+      .filter((t) => t.state === 'accepted' && !t.pullRequest)
+      .map((t) => t.taskId);
+    if (unpublished.length) outcome = { ...outcome, unpublished };
     await store.update(runId, (s) => {
       s.session.state = outcome.state;
       s.session.endedAt = new Date(this.now()).toISOString();
@@ -1185,7 +1192,7 @@ export class WorkflowEngine {
         runId,
         type: 'session.stopped',
         status: 'info',
-        data: { reason: outcome.reason, counts },
+        data: { reason: outcome.reason, counts, ...(unpublished.length ? { unpublished } : {}) },
       });
     } else {
       await bus.emit({
@@ -1198,6 +1205,7 @@ export class WorkflowEngine {
             state: outcome.state,
             reason: outcome.reason,
             counts,
+            ...(unpublished.length ? { unpublished } : {}),
             tasksStarted: this.startedIds.size,
             peakConcurrency: this.maxConcurrentObserved,
           },

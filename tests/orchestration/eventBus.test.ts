@@ -97,8 +97,8 @@ describe('D10: per-event data schema validation', () => {
       type: 'task.state_changed',
       data: { from: 'queued', to: 'assigned', extra: 1 },
     });
-    await bus.emit({ runId: RUN_ID, type: 'plan.created', data: {} }); // Chetan's event: no schema registered
+    await bus.emit({ runId: RUN_ID, type: 'pr.created', data: {} }); // Deeraj's event: no schema registered
     expect(store.eventsOf('task.state_changed')[0]?.data).toMatchObject({ extra: 1 });
-    expect(store.eventsOf('plan.created')).toHaveLength(1);
+    expect(store.eventsOf('pr.created')).toHaveLength(1);
   });
 });
