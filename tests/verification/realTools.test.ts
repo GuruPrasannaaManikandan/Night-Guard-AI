@@ -285,6 +285,14 @@ describe('WorkspaceManager over several runs', () => {
     expect(t.g('branch', '--list', first.branch)).not.toBe(''); // the earlier branch is kept
   }, 30_000);
 
+  it('a repaired file with an accent in its name is inside the plan', async () => {
+    const t = target({ 'café.ts': '1\n' });
+    const m = t.manager();
+    const ws = await created(m, task('accent'), t.sha);
+    writeFileSync(join(ws.path, 'café.ts'), '2\n');
+    expect(await m.changedFiles(ws)).toEqual(['café.ts']);
+  }, 30_000);
+
   it('deletes installed packages that are links (junctions on Windows), and never what they point to', async () => {
     const t = target({ 'a.ts': '1\n', '.gitignore': 'node_modules\n' });
     const outside = join(t.root, 'outside');

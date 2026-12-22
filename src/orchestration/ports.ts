@@ -30,6 +30,7 @@ export interface WorkspaceManager {
   commit(ws: Workspace, task: Task, msg: string, acceptedRevision?: string): Promise<string>;
   push(ws: Workspace): Promise<Result<void>>;
   remove(ws: Workspace): Promise<void>;
+  exists?(ws: Workspace): Promise<boolean>;
 }
 export interface VerificationPipeline {
   /** Rejects when `signal` aborts, after ending the command that was running. */

@@ -9,11 +9,12 @@ export const SECRET_ENV_KEYS = [
   'TIRION_CREDENTIALS_JSON',
 ] as const;
 
+/** Not in the middle of a word: `sk-` is also in `disk-usage-…` and `task-…`. */
 export const SECRET_REGEX_SOURCES: readonly string[] = [
-  'gh[pousr]_[A-Za-z0-9]{20,}',
+  '(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}',
   'github_pat_[A-Za-z0-9_]{20,}',
-  'sq[pua]_[A-Za-z0-9]{20,}',
-  'sk-[A-Za-z0-9-_]{20,}',
+  '(?<![A-Za-z0-9])sq[pua]_[A-Za-z0-9]{20,}',
+  '(?<![A-Za-z0-9])sk-[A-Za-z0-9-_]{20,}',
   'Bearer\\s+\\S+',
 ];
 

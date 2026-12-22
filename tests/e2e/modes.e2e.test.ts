@@ -30,6 +30,10 @@ describe('nightguard run, other modes', () => {
   it('F14: without the long-lived pattern in SonarQube nothing is accepted, and the evidence says why', async () => {
     w = await World.create({ a: fix('a') }, { limits: { stopWhenIdle: true, maxAttempts: 1 } });
     w.longLived = /^(branch|release)-.*$/; // SonarQube's default
+    const refused = await w.cli(['run']);
+    expect(refused.code, refused.out).toBe(3);
+    expect(refused.out).toContain('sonar.branches: no repair would be accepted');
+    w.settingsHidden = true; // doctor can only warn then
     const r = await w.cli(['run']);
     expect(r.code, r.out).toBe(0);
     expect(w.task('a').state).toBe('failed');

@@ -15,6 +15,7 @@ import { HttpSonarClient } from '../../integrations/sonarqube/index.js';
 import { CliTirionAdapter } from '../../integrations/tirion/index.js';
 import { Redactor } from '../../logging/index.js';
 import { OmegaRuntimeFactory } from '../../orchestration/index.js';
+import { FULL_PATTERN, FULL_PREFIX } from '../../repair/fullScan.js';
 import { DefaultBranchDetector, LocalRepositoryAdapter, defaultGit } from '../../repository/index.js';
 import type { CliDeps, DoctorCheckResult, DoctorCheckStatus, DoctorReport } from '../deps.js';
 import { EXIT_CONFIG_OR_PREREQ, EXIT_OK, EXIT_USAGE, type ExitCode } from '../exitCodes.js';
@@ -35,6 +36,7 @@ export const ALL_DOCTOR_CHECK_IDS = [
   'github.push',
   'sonar.auth',
   'sonar.project',
+  'sonar.branches',
   'sonar.scanner',
   'omega.package',
   'omega.model',
@@ -205,6 +207,20 @@ export async function runDoctorChecks(
       return missing(techDebt, 'sonar.organization / sonar.projectKey');
     const r = await sonar().getProject();
     return r.ok ? ['pass', `project ${r.value.key} (${r.value.name})`] : because(r.error);
+  });
+  await check('sonar.branches', techDebt, async () => {
+    const problem = noSonar();
+    if (problem) return problem;
+    const key = 'sonar.branch.longLivedBranches.regex';
+    const r = await sonar().getSettings([key, 'sonar.autoscan.enabled']);
+    const pattern = r.ok ? r.value[key] : undefined;
+    if (!r.ok || pattern === undefined)
+      return ['warn', `not readable; the project's long-lived branches pattern must be ${FULL_PATTERN}`];
+    if (r.value['sonar.autoscan.enabled'] === 'true')
+      return ['fail', 'Automatic Analysis is on, so SonarQube refuses other scans: turn it off'];
+    return new RegExp(`^(?:${pattern})$`).test(`${FULL_PREFIX}run/task`)
+      ? ['pass', 'the long-lived branches pattern lets NightGuard check repaired issues']
+      : ['fail', `no repair would be accepted: set the long-lived branches pattern to ${FULL_PATTERN}`];
   });
   // The scanner, Omega and Tirion take seconds each to start and do not depend on each other.
   const scanner = check('sonar.scanner', techDebt, async () => {

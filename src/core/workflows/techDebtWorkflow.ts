@@ -213,6 +213,12 @@ export interface RepairOutput {
   subagentSessionId: string;
 }
 
+const stoppedEarly = (ctx: StageContext, taskId: string): NightGuardError =>
+  makeError('TIRION_INTERRUPTED', 'the run was stopped before Tirion started', C, 'repair.start', {
+    runId: ctx.runId,
+    taskId,
+  });
+
 export class RepairStage implements StageExecutor<RepairInput, RepairOutput> {
   readonly stage = 'repair' as const;
   readonly agentId = 'repair' as const;
@@ -245,6 +251,7 @@ export class RepairStage implements StageExecutor<RepairInput, RepairOutput> {
     const call = this.deps.tirion.buildArgs(inv);
     // F78: supervisor limit = tirion --timeout + 60 s grace (doc 01 §4.6).
     const timeoutMs = Math.round(this.opts.tirionTimeoutSec * 1000 + (this.opts.graceMs ?? 60_000));
+    if (ctx.signal.aborted) return fail(stoppedEarly(ctx, input.task.taskId));
     let sessionId: string;
     try {
       sessionId = await this.runtime.startSubagent({
@@ -268,6 +275,7 @@ export class RepairStage implements StageExecutor<RepairInput, RepairOutput> {
     this.opts.onSession?.(sessionId);
     const onAbort = () => void this.runtime.cancelSubagent(sessionId, 'shutdown').catch(() => undefined);
     ctx.signal.addEventListener('abort', onAbort, { once: true });
+    if (ctx.signal.aborted) onAbort(); // the stop came while Tirion was starting: the event is over
     try {
       const outcome = await this.runtime.waitSubagent(sessionId);
       if (outcome.status === 'timed_out') {
@@ -372,6 +380,9 @@ export class PublishStage implements StageExecutor<PublishInput, PullRequestRef 
   async run(input: PublishInput, ctx: StageContext): Promise<Result<PullRequestRef | null>> {
     try {
       const { workspaces, prs } = this.deps;
+      // Local-only run that is resumed: the worktree goes away once its repair is committed, so it is done.
+      if (this.opts.createPullRequests === false && (await workspaces.exists?.(input.workspace)) === false)
+        return ok(null);
       await workspaces.commit(input.workspace, input.task, input.commitMessage, input.verification.revision);
       if (this.opts.createPullRequests === false) {
         await workspaces.remove(input.workspace).catch(() => undefined);

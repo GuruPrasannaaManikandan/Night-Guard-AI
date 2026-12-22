@@ -107,6 +107,8 @@ export class World {
   checks: { id: number; name: string; status: string; conclusion: string | null }[] = [];
   /** The project's pattern for long-lived branches; what they do: docs/evidence/spikes/sonar-branches.md. */
   longLived = /^((branch|release)-.*|nightguard-full\/.*)$/;
+  /** The token may not read the project's settings. */
+  settingsHidden = false;
   /** Every scan in order, with the branch type SonarQube gave it and the issues that are still in the code. */
   readonly scans: { branch: string; type: 'SHORT' | 'LONG'; issues: string[] }[] = [];
   private server!: Server;
@@ -381,6 +383,14 @@ export class World {
         const scan = this.scans[Number(p('analysisId')?.slice(2)) - 1];
         return send({ projectStatus: { status: scan?.type === 'LONG' ? 'NONE' : 'OK', conditions: [] } });
       }
+      case '/api/settings/values':
+        if (this.settingsHidden) return send({ errors: [{ msg: 'Insufficient privileges' }] }, 403);
+        return send({
+          settings: [
+            { key: 'sonar.branch.longLivedBranches.regex', value: this.longLived.source.slice(1, -1) },
+            { key: 'sonar.autoscan.enabled', value: 'false' },
+          ],
+        });
       case '/api/project_branches/list':
         return send({
           branches: [{ name: 'main', isMain: true, type: 'LONG' }, ...this.scans].map((b) => ({

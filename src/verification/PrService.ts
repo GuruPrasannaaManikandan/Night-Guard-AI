@@ -157,18 +157,8 @@ export class PrService {
       body: renderPrBody(task, result),
       draft,
     });
-    if (!r.ok) {
-      const error = { ...r.error, code: 'PR_CREATE_FAILED' as const, retryable: true };
-      await this.d.bus.emit({
-        runId,
-        type: 'pr.failed',
-        taskId: task.taskId,
-        status: 'failed',
-        error,
-        data: {},
-      });
-      return fail(error);
-    }
+    // The engine records the failure and emits `pr.failed` (C23).
+    if (!r.ok) return fail({ ...r.error, code: 'PR_CREATE_FAILED', retryable: true });
     const ref: PullRequestRef = {
       ...r.value,
       url: r.value.url || prUrl(this.d.repoHtmlUrl, r.value.number),

@@ -103,7 +103,7 @@ Global options available on all commands:
 | `4` | Run or log file not found |
 | `5` | Persisted state corrupt, schema-incompatible, or recovery unsafe |
 | `6` | Run locked (another active NightGuard run holds the repository lock) |
-| `130` | Interrupted by `SIGINT` |
+| `130` | Forced to end by a second Ctrl+C (the first one stops the run in order: `0`); end of `logs --follow` |
 
 ---
 

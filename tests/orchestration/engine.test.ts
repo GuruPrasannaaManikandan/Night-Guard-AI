@@ -55,6 +55,8 @@ interface Spec {
   /** Faults in the real HandoffManager for repair → verifier of one task, on its first `times` attempts. */
   handoffFault?: { key: string; kind: 'reject' | 'persist'; times: number }; // the repair stage keeps running this long, ignoring the abort signal
   discoverThrows?: boolean;
+  discoverFails?: number; // the first n cycles fail, retryable
+  publishFails?: boolean;
   reportThrows?: boolean; // discovery duration (fails when aborted, like the real DiscoverStage)
   /** RecoveryService.apply stand-in (Deeraj's service is a test fake here): mutates state via the SM. */
   recoveryApply?: (x: { store: MemoryStateStore; sm: TaskStateMachine }) => Promise<void>;
@@ -95,6 +97,7 @@ async function run(spec: Spec) {
   };
   const keyOf = (t: Task) => t.issueId.replace('sonar:', '');
   let cycle = 0;
+  let discoveries = 0;
   const taskIds: Record<string, string> = {};
   const repairAttempts = new Map<string, number>();
   const verifyCalls = new Map<string, number>();
@@ -104,6 +107,8 @@ async function run(spec: Spec) {
       async run(input, ctx): Promise<Result<DiscoverOutput>> {
         if (spec.discoverMs) await new Promise((res) => setTimeout(res, spec.discoverMs));
         if (spec.discoverThrows) throw new Error('scout crashed');
+        if (discoveries++ < (spec.discoverFails ?? 0))
+          return { ok: false, error: makeError('AGENT_RUN_FAILED', 'the scout skipped a tool', 't', 'd') };
         if (ctx.signal.aborted)
           return { ok: false, error: makeError('AGENT_RUN_FAILED', 'aborted', 't', 'd') };
         const list = spec.issues[cycle++] ?? [];
@@ -250,7 +255,15 @@ async function run(spec: Spec) {
         });
       },
     },
-    publish: { run: async ({ task }) => svc.prs.createForAcceptedTask(task, {} as never) },
+    publish: {
+      run: async ({ task }) =>
+        spec.publishFails
+          ? {
+              ok: false,
+              error: makeError('GITHUB_UNAVAILABLE', 'push failed: no route', 'workspace', 'push'),
+            }
+          : svc.prs.createForAcceptedTask(task, {} as never),
+    },
     report: {
       run: async () => {
         if (spec.reportThrows) throw new Error('reporter crashed');
@@ -313,6 +326,7 @@ async function run(spec: Spec) {
     discoverInputs: { repositoryPath: '/r', exclude: [] },
     tickMs: 20,
     shutdownGraceMs: 2_000,
+    discoveryRetryMs: 10,
   });
   return {
     ...h,
@@ -1126,6 +1140,36 @@ describe('Gemini #6: discovery cut short by shutdown', () => {
     const out = await r.engine.start(session());
     expect(out.state).toBe('completed');
     expect(Object.values(r.store.states.get(RUN_ID)?.discoveries ?? {})[0]?.state).toBe('completed');
+  });
+});
+
+describe('release audit', () => {
+  it('a first discovery that fails once is tried again instead of ending the night', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], discoverFails: 1 });
+    expect((await r.engine.start(session())).state).toBe('completed');
+    expect(Object.values(r.tasks()).map((t) => t.state)).toEqual(['accepted']);
+    expect(Object.values(r.store.states.get(RUN_ID)?.discoveries ?? {}).map((c) => c.state)).toEqual([
+      'failed',
+      'completed',
+    ]);
+  });
+
+  it('it is not tried more than maxAttempts times', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], discoverFails: 9, limits: { maxAttempts: 3 } });
+    expect(await r.engine.start(session())).toEqual({ state: 'failed', reason: 'initial discovery failed' });
+    expect(r.store.eventsOf('discovery.completed')).toHaveLength(3);
+  });
+
+  it('C23: a failed push is one pr.failed event, and the task says why', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], publishFails: true });
+    const out = await r.engine.start(session());
+    expect(out.unpublished).toHaveLength(1);
+    expect(r.store.eventsOf('pr.failed')).toHaveLength(1);
+    expect(Object.values(r.tasks())[0]?.lastError).toMatchObject({
+      code: 'PR_CREATE_FAILED',
+      message: 'push failed: no route',
+      details: { code: 'GITHUB_UNAVAILABLE' },
+    });
   });
 });
 

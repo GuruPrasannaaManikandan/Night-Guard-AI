@@ -96,7 +96,7 @@ Binary `nightguard` (package `bin`), built with `commander`. Global options: `--
 | 4 | run not found / no such logs |
 | 5 | state corrupt / incompatible / recovery unsafe |
 | 6 | run locked (another active run for this repository) |
-| 130 | interrupted by SIGINT |
+| 130 | forced to end by a second SIGINT/SIGTERM; the first one stops the run in order and is 0 (F77, agreed on issue #6). `logs --follow` ends with 130 |
 
 ### 4.2 Commands
 

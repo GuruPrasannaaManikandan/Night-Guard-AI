@@ -99,6 +99,9 @@ function guard(name: string, fn: () => Promise<unknown>): AgentTool['execute'] {
 const failure = (code: Parameters<typeof makeError>[0], msg: string, op: string) =>
   new NightGuardFailure(makeError(code, msg, 'agents/tools', op));
 
+/** A model may call the tool twice, also in one turn: the pipeline runs once per execution. */
+const verifications = new WeakMap<object, Promise<VerificationResult>>();
+
 export function buildToolset(s: ToolServices): AgentToolset {
   const scan_repository: AgentTool = {
     name: 'scan_repository',
@@ -245,12 +248,13 @@ export function buildToolset(s: ToolServices): AgentToolset {
       // stores its result under the id it is given, and PrService and recovery read it by the id the engine
       // records on the task (`lastExecutionId`), so it must not get the repair's id (proposal C21).
       const execution: RepairExecution = { ...inp.execution, executionId: scope.executionId };
-      const result: VerificationResult = await s.verification.verify(
-        execution,
-        inp.plan,
-        inp.workspace,
-        scope.signal,
-      );
+      let running = verifications.get(scope);
+      if (!running) {
+        running = s.verification.verify(execution, inp.plan, inp.workspace, scope.signal);
+        verifications.set(scope, running);
+        running.catch(() => verifications.delete(scope)); // a failed one may be tried again
+      }
+      const result = await running;
       record('run_verification', true, result);
       return { ok: true, decision: result.decision, reasons: result.reasons };
     }),

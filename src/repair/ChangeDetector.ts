@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
 import type { ChangeSet, Workspace } from '../contracts/repair.js';
 import { isSafeRelativePath, protectedMatcher } from '../core/protectedPaths.js';
+import { gitEnv } from '../core/secretEnv.js';
 
 const MAX_RELATED = 3;
 
@@ -123,7 +124,7 @@ function git(cwd: string, args: string[], env: Record<string, string> = {}): Pro
       [...safe, ...args],
       {
         cwd,
-        env: { ...process.env, ...env },
+        env: { ...gitEnv(args), ...env },
         maxBuffer: 64 * 1024 * 1024,
         timeout: 60_000,
         windowsHide: true,

@@ -185,4 +185,10 @@ describe('F79-F82 — Logger, Redactor, EventLogSink, and validate-logs', () => 
     expect(raw).toContain('[REDACTED]');
     expect(validateLogFile(jsonlPath).valid).toBe(true);
   });
+
+  it('does not redact words that only contain a token prefix', () => {
+    const text = 'const css = "disk-usage-indicator-wrapper-element"; // task-abcdefghijklmnopqrstuvwx';
+    expect(new Redactor({ env: {} }).redact(text)).toBe(text);
+    expect(new Redactor({ env: {} }).redact(`key=sk-${'a'.repeat(24)}`)).toBe('key=[REDACTED]');
+  });
 });

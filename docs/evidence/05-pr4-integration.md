@@ -55,7 +55,7 @@ branch adds what it needs around it:
 | Check | Result | Services |
 |---|---|---|
 | typecheck, lint, format, import cycles, build | passed | none |
-| `pnpm test` | 605 passed, 0 failed, 20 skipped (live or opt-in tests) | stand-ins; git, npm and processes are real |
+| `pnpm test` | before #9 was added, on Windows: 605 passed, 0 failed, 20 skipped. For `6f95fb1` in CI: 613 passed on Ubuntu, 608 on Windows | stand-ins; git, npm and processes are real |
 | `pnpm test:e2e` | 9 of 9 passed: run, `--dry-run`, detach, stop, kill, resume, report | stand-ins for the model, SonarQube, GitHub and Tirion (see [04](04-cli-integration.md)); Omega itself is real |
 | `tests/crash/engine.crash.test.ts` with `NG_CRASH_ENGINE=1` | 5 of 5 passed: killed in five states and resumed in a new process | stand-ins |
 
