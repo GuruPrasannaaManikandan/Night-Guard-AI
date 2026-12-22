@@ -57,9 +57,12 @@ The handle differs from doc 01 §4.1 on purpose. `OmegaRuntimeHandle` exposes `r
 | I22 | A run ends `completed` only when no work was lost. `finish()` marks every task still active as `interrupted` (retrying a failed write) and ends the session `failed` (`unfinished_tasks`, exit 1) if a task was lost: found active, `retry_pending` or `rejected` at an idle end, or `queued` without a reason (budget, unavailable agent). A requeue now counts as pending work until it is persisted. | Audit 2026-12-22: 5 of 12 runs on Deeraj's real store ended `completed` with unfinished tasks. |
 | I23 | `maxDurationMinutes` is measured from when the engine starts working, not from `session.startedAt`. | Proposal C20. |
 | I24 | An error in `RecoveryService.apply` ends the session `failed` with that error (`RECOVERY_UNSAFE`); `WorkflowEngine.resume` does not reject. | Same rule as `start()`. |
-| I25 | After recovery the engine publishes tasks that were accepted before the crash and have no PR, using the stored `VerificationResult` of the accepting execution only. Any other result, or a read error, is recorded on the task (`PR_CREATE_FAILED`) and in `pr.failed`. Does not work with Deeraj's modules until C21 is settled. | Proposal C21. |
+| I25 | After recovery the engine publishes tasks that were accepted before the crash and have no PR, using the stored `VerificationResult` of the accepting execution only. Any other result, or a read error, is recorded on the task (`PR_CREATE_FAILED`) and in `pr.failed`. | Proposal C21. |
 | I26 | `resumeSession` is the entry point for `nightguard resume`, with the same lock, heartbeat, shutdown and cleanup as `runSession`. Until the recovery plan succeeds, the engine side does not change the persisted run. | Proposal C22. |
 | I27 | On resume, queued dependents of a prerequisite that ended `failed` / `awaiting_human_review` during recovery are `skipped` (`DEPENDENCY_FAILED`). A discovery cycle still `running` is closed as `interrupted`, and the engine discovers again at once when the last cycle was cut short or none completed. | Audit of `a6c9e36`. |
+| I28 | The verifier tool passes the pipeline the verification's own execution id (`…-verify`), and `VerifyStage` rejects a result with another id. | Proposal C21. |
+| I29 | An accepted task without a pull request makes the exit code 1 and is listed as `unpublished`; the session state stays `completed`. | Proposal C23. |
+| I30 | The worktree is reset before every Tirion start, also right after `create`, which returns the existing worktree of a repair whose process was killed. | Tirion is not idempotent (doc 03 §5). |
 
 ## 4. Interfaces that affect other developers (please confirm)
 
@@ -130,24 +133,17 @@ NG_IT_OMEGA=1 OMEGA_MODEL=<vendor:model> <PROVIDER_KEY>=… pnpm test:live
 - Live runs: they need a model key, Node ≥ 22.18, and teammates' real modules (IC-2).
 - `docs/evidence/omega-trace/<runId>/events.jsonl` (deliverable 7) comes from the first live slice.
 - The CLI wiring (`nightguard run/status/stop/doctor`) is Agneay's. `nightguard run` calls `runSession`; `resume` calls `resumeSession`; `status` uses `StatusProvider`; `stop` uses `writeStopFile`; `doctor` uses `OmegaRuntimeFactory.probe`.
-- **Publishing does not work with Deeraj's real modules yet** (proposal C21). The verification result is stored
-  under the repair's execution id and looked up under the verify id, so every accepted task ends without a PR,
-  in a normal run and after a crash. An earlier version of this section said that resume on the real modules had
-  produced one PR per task. **That was wrong:** the probe behind it wrote the result under the id the engine
-  expected, which hid the mismatch.
-- CI and `pnpm validate` use fakes for Deeraj's modules, so they cannot show this. On 2026-12-22 this branch was
-  merged locally with `feat/deeraj-on-orchestration` (`4adde35`) and tested with the real FileStateStore,
-  TaskRegistry, RetryPolicy, RecoveryService, VerificationPipeline, WorkspaceManager and PrService, real git
-  worktrees and a child process that is really killed (local branch `local/pr2-deeraj-integration`).
-  SonarQube, the issue check, planner, Tirion and the GitHub API were stand-ins. Results: a kill during
-  discovery, repair or verification is recovered; dependents of a failed task are skipped; a failing `apply()`
-  ends `failed` with exit 5. Publishing passes only with the change held for C21.
-- `FileStateStore.load()` can race with a write on Windows (EPERM). When that loses work, the run now ends
-  `failed`. The race itself is in Deeraj's module and still open.
+- Real modules, 2026-12-22, local merge of this branch with `feat/deeraj-on-orchestration` (`561f244`) and
+  `feat/chetan-tirion-sonarqube` (`6fd3212`): two issues are repaired, verified and published, one PR each, with
+  the real engine, store, recovery, worktrees, verification pipeline, `PrService`, SonarQube client (over HTTP) and
+  `RepairService`. Killing the process at five points and resuming gives one PR per task. Stand-ins: the SonarQube
+  server, the scanner and Tirion programs, the GitHub API, the repository scanner and the model. CI uses fakes for
+  the other modules, so it cannot show this. An earlier version of this section reported publishing on resume from a
+  probe that wrote the result under the id the engine expected; that hid the C21 mismatch, fixed since (I28).
+- That result needs a build and test command that is not `npm`/`npx`/`pnpm` on Windows, and `.scannerwork` in the
+  target's `.gitignore`. Without either, the verification module at `561f244` rejects every repair (Deeraj, PR #3).
 - A worktree edited after acceptance is still committed: nothing compares it with the verified revision before
   the PR is created. The check needs `WorkspaceManager.worktreeRevision` in the port (Deeraj).
-- A process killed during a repair leaves its worktree dirty and not recorded on the task, so the next attempt
-  starts from the leftovers. Verification rejects out-of-scope files, but that uses up an attempt.
 - `resume` in detached mode: `spawnDetached` treats an earlier `session.started` event as a successful start, so
-  the CLI must run `resume` in the foreground until C24 is decided. What a run reports when a PR could not be
-  created is also open (C23).
+  the CLI must run `resume` in the foreground until C24 is decided. Which component emits `pr.failed` is
+  also open (C23).
