@@ -1,0 +1,2 @@
+# LF everywhere: Prettier checks line endings, and a Windows checkout would otherwise get CRLF.
+* text=auto eol=lf
