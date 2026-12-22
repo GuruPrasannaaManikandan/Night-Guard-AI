@@ -77,7 +77,7 @@ export class WorkspaceManager {
       if (found === 'foreign') throw new Error(`worktree directory already exists: ${dir}`);
       // The same task (same issue, same base) had a worktree in an earlier run. That run is over (this one
       // holds the repository lock), so its worktree makes room; its branch stays.
-      if (found && found !== branch) await this.g(['worktree', 'remove', '--force', dir]);
+      if (found && found !== branch) await this.drop(dir);
       // `found === branch`: this run's own worktree; the process died before recording it.
       if (found !== branch) {
         await fs.mkdir(path.dirname(dir), { recursive: true });
@@ -153,6 +153,8 @@ export class WorkspaceManager {
   async reset(ws: Workspace): Promise<void> {
     await this.g(['reset', '--hard', ws.baseSha], ws.path);
     await this.g(['clean', '-fdx'], ws.path);
+    for (const line of (await this.g(['status', '--porcelain', '--ignored', '-z'], ws.path)).split('\0'))
+      if (line) await this.erase(path.join(ws.path, line.slice(3)));
     await this.emit('workspace.reset', ws, await this.recordOf(ws.branch));
   }
 
@@ -266,8 +268,20 @@ export class WorkspaceManager {
 
   /** The branch stays; a worktree that cannot be deleted (a file still open on Windows) is left in place. */
   async remove(ws: Workspace): Promise<void> {
-    const r = await this.o.git.run(this.o.targetRepo, ['worktree', 'remove', '--force', ws.path]);
-    if (r.exitCode === 0) await this.emit('workspace.removed', ws, await this.recordOf(ws.branch));
+    await this.drop(ws.path);
+    await this.emit('workspace.removed', ws, await this.recordOf(ws.branch));
+  }
+
+  /**
+   * git does not delete Windows junctions, and npm and pnpm put them into node_modules: what git leaves of a
+   * worktree is deleted here. A link is removed, never followed.
+   */
+  private async drop(dir: string): Promise<void> {
+    await this.g(['worktree', 'remove', '--force', dir]);
+    await this.erase(dir);
+  }
+  private erase(file: string): Promise<void> {
+    return fs.rm(file, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 
   /**
@@ -281,7 +295,7 @@ export class WorkspaceManager {
     try {
       return await fn(dir);
     } finally {
-      await this.o.git.run(this.o.targetRepo, ['worktree', 'remove', '--force', dir]);
+      await this.drop(dir).catch(() => undefined);
     }
   }
 }

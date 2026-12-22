@@ -4,7 +4,7 @@
  * leftovers of earlier runs. Real git repositories, worktrees and processes; no network.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { BranchInfo } from '../../src/contracts/repository.js';
@@ -275,6 +275,28 @@ describe('WorkspaceManager over several runs', () => {
     expect(second).toMatchObject({ path: first.path, branch: expect.stringContaining(next.runId) as string });
     expect(readFileSync(join(second.path, 'a.ts'), 'utf8')).toBe('let x = 1;\n');
     expect(t.g('branch', '--list', first.branch)).not.toBe(''); // the earlier branch is kept
+  }, 30_000);
+
+  it('deletes installed packages that are links (junctions on Windows), and never what they point to', async () => {
+    const t = target({ 'a.ts': '1\n', '.gitignore': 'node_modules\n' });
+    const outside = join(t.root, 'outside');
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'keep.txt'), 'x');
+    const link = (dir: string) => {
+      mkdirSync(join(dir, 'node_modules'));
+      symlinkSync(outside, join(dir, 'node_modules/pkg'), 'junction');
+    };
+    const m = t.manager();
+    const ws = await created(m, task('links'), t.sha);
+    link(ws.path);
+    await m.reset(ws);
+    expect(existsSync(join(ws.path, 'node_modules'))).toBe(false);
+    link(ws.path);
+    await m.remove(ws);
+    expect(existsSync(ws.path)).toBe(false);
+    const clean = await m.withCleanCheckout(t.sha, async (dir) => (link(dir), dir));
+    expect(existsSync(clean)).toBe(false);
+    expect(readFileSync(join(outside, 'keep.txt'), 'utf8')).toBe('x');
   }, 30_000);
 
   it('takes over its own worktree when the process died before recording it', async () => {
