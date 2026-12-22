@@ -85,7 +85,7 @@ export interface WorkspaceManager {
   create(task: Task, baseSha: string): Promise<Result<Workspace>>;   // git worktree add -b <branch> <dir> <baseSha>
   reset(ws: Workspace): Promise<void>;                                // git -C <wt> reset --hard <baseSha> && git clean -fdx
   verifyIsolation(ws: Workspace, before: BranchInfo): Promise<VerificationEvidence['isolation']>;
-  commit(ws: Workspace, task: Task, msg: string): Promise<string>;   // only after accepted; returns sha
+  commit(ws: Workspace, task: Task, msg: string, acceptedRevision?: string): Promise<string>; // only after accepted; refuses any other revision (C25); returns sha
   push(ws: Workspace): Promise<Result<void>>;                         // git push origin <branch> (no --force); idempotent
   remove(ws: Workspace): Promise<void>;
 }
@@ -155,14 +155,14 @@ export interface RecoveryService { plan(runId: RunId): Promise<Result<RecoveryRe
 | Last persisted state | Evidence check | Action |
 |---|---|---|
 | `accepted`, `failed`, `skipped`, `cancelled`, `awaiting_human_review` | — | keep; emit `task.skipped_on_resume` |
-| `assigned` | — | → `interrupted` → `retry_pending` (attempt unchanged: nothing ran) |
+| `assigned` | — | → `interrupted` → `retry_pending` (attempt unchanged: nothing ran; `apply` never changes `attempt`, C6) |
 | `running` (stage repair) | worktree exists? | `interrupted`; `reset` worktree; → `retry_pending` attempt+1 (`restart_stage`) |
 | `verifying` | ChangeSet patch on disk matches worktree diff hash? | yes ⇒ `interrupted → verifying` (`rerun_verification`); no ⇒ restart stage |
 | `verifying` (or `accepted` without persisted PR ref) | `findPullRequestByHead(branch)` returns PR with marker | persisted accepted `VerificationResult` exists ⇒ `interrupted → accepted` (`reconcile_pr`), `pr.reused` |
 | any | state inconsistent (e.g., PR exists but no accepted result) | `awaiting_human_review` (`needs_human`) |
 
 4. Emit `recovery.interrupted_detected` (list), write `RecoveryRecord` into state, checkpoint `recovery_completed`, emit `recovery.completed` or `recovery.failed`.
-5. `apply` hands to `WorkflowEngine.resume(runId, record)` (Prasannaa); session `interrupted → recovering → running`; `session.resumedFrom` appended.
+5. `apply` does **not** call the engine (C14). The CLI calls `resumeSession` (C22), which calls `plan` and then `WorkflowEngine.resume(session, record)` (Prasannaa); the engine calls `apply`, continues the recovered tasks (C15) and publishes accepted tasks that have no pull request (C21). Session `interrupted → recovering → running`; `session.resumedFrom` appended.
 
 ### 5.1 Recovery sequence
 
@@ -196,7 +196,7 @@ sequenceDiagram
 
 ## 7. Public interface
 
-`CommandRunner`, `VerificationPipeline` (`verify(execution: RepairExecution, plan: RepairPlan, ws: Workspace): Promise<VerificationResult>`), `AcceptancePolicy`, `WorkspaceManager`, `PrService`, `StateStore` (INTEGRATION_MATRIX §7.8), `CheckpointService`, `RecoveryService`, `TaskRegistry`, `RetryPolicy`, `IdempotencyLedger`, `FlakyTestAnalyzer`.
+`CommandRunner`, `VerificationPipeline` (`verify(execution: RepairExecution, plan: RepairPlan, ws: Workspace, signal?: AbortSignal): Promise<VerificationResult>`; `signal` ends the running command, C25), `AcceptancePolicy`, `WorkspaceManager`, `PrService`, `StateStore` (INTEGRATION_MATRIX §7.8), `CheckpointService`, `RecoveryService`, `TaskRegistry`, `RetryPolicy`, `IdempotencyLedger`, `FlakyTestAnalyzer`.
 
 ## 8. Dependencies on other developers
 
@@ -221,7 +221,7 @@ watch -n 10 nightguard status --run-id $RUN_ID
 #    evidence: status shows accepted ≥ 2, running = 1; checkpoints/ has ≥ 4 files
 
 # 3. pull the plug: SIGKILL the engine (no graceful shutdown) — and Tirion with it
-kill -9 $(cat runs/$RUN_ID/pid); pkill -9 -f "tirion --prompt" || true
+kill -9 $(node -p "require('./runs/$RUN_ID/pid.json').pid"); pkill -9 -f "tirion --prompt" || true
 nightguard status --run-id $RUN_ID                 # shows stale heartbeat, session not completed
 
 # 4. restart with the ORIGINAL run id

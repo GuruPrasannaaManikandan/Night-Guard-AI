@@ -90,7 +90,7 @@ Binary `nightguard` (package `bin`), built with `commander`. Global options: `--
 | Code | Meaning |
 |---|---|
 | 0 | success |
-| 1 | operation failed (runtime error, report write failure) |
+| 1 | operation failed (runtime error, report write failure, a verified repair without a pull request (C23), a failed side workflow (C28)) |
 | 2 | usage error / unsupported option (incl. deferred features) |
 | 3 | configuration or prerequisite failure (doctor fail, missing config, init conflict) |
 | 4 | run not found / no such logs |
@@ -138,7 +138,7 @@ Precedence CLI > env > file > defaults (INTEGRATION_MATRIX §11). Secrets only f
 
 ## 6. Reporting (F83–F87)
 
-`ReportBuilder.build(runId)` reads only `state.json`, `history.jsonl`, `events.jsonl`, `checkpoints/`, Sonar main-branch gate (optional live call at report time, marked with `retrievedAt`). Produces `MorningReport` (INTEGRATION_MATRIX §7.10). Renderers:
+`ReportBuilder.build(runId)` reads only `state.json`, `history.jsonl`, `events.jsonl`, `checkpoints/`, Sonar main-branch gate (optional live call at report time, marked with `retrievedAt`). Produces `MorningReport` (INTEGRATION_MATRIX §7.10). Signatures (C13): `build(runId): Promise<Result<MorningReport>>`, `renderAll(report, narrative?): Promise<Result<string[]>>`. Renderers:
 
 - **Markdown** `report.md`: Summary · Repository · Issues · Repairs table · Pull requests · Verification · Agents · Recoveries · Failures & human actions · Pending · Data availability.
 - **JSON** `report.json`: validated with ajv against `schemas/morning-report.schema.json`.
@@ -617,7 +617,7 @@ Each block below is the binding acceptance specification for one function you ow
 | **Priority / owner / status** | P0 · Agneay B Nair · planned |
 | **Priority rationale** | Primary entry. |
 | **Dependencies** | F95, F72-F75 |
-| **Expected behaviour** | `nightguard run` runs doctor checks, creates session, prints runId, starts `WorkflowEngine`. |
+| **Expected behaviour** | `nightguard run` runs doctor checks, then calls `runSession` (C18), which creates the session and starts `WorkflowEngine`; prints runId and exits with its `exitCode`. |
 | **Preconditions** | Config. |
 | **Input** | Options. |
 | **Expected output** | runId on stdout; exit codes per CLI spec. |
@@ -665,7 +665,7 @@ Each block below is the binding acceptance specification for one function you ow
 | **Priority / owner / status** | P0 · Agneay B Nair · planned |
 | **Priority rationale** | Pull-the-plug. |
 | **Dependencies** | F65 |
-| **Expected behaviour** | `nightguard resume --run-id <id>` calls `RecoveryService.recover` then `WorkflowEngine.resume`. |
+| **Expected behaviour** | `nightguard resume --run-id <id>` calls `resumeSession` (C22), prints the plan it gets from `onPlanned` and exits with its `exitCode`. |
 | **Preconditions** | Interrupted run. |
 | **Input** | runId. |
 | **Expected output** | Recovery summary + continued run. |
