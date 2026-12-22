@@ -13,15 +13,7 @@
  * load()/write race on Windows (Deeraj's module). Without it the store runs as it is.
  */
 import { EventEmitter } from 'node:events';
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Task } from '../../src/contracts/tasks.js';
@@ -133,14 +125,24 @@ export function proc(keys: string[], hooks: Hooks = {}) {
   const github = {
     findPullRequestByHead: async (head: string) => {
       const p = w.prs.find((x) => x.head === head);
-      return { ok: true as const, value: (p ? { ...p, base: 'main', updatedAt: '' } : null) as never };
+      return {
+        ok: true as const,
+        value: (p ? { ...p, base: 'main', updatedAt: new Date().toISOString() } : null) as never,
+      };
     },
     createPullRequest: async (i: { head: string; base: string; body: string; draft: boolean }) => {
       const p = { number: w.prs.length + 1, head: i.head, body: i.body };
       w.prs.push(p);
       return {
         ok: true as const,
-        value: { ...p, url: '', base: i.base, draft: i.draft, createdAt: '', reused: false },
+        value: {
+          ...p,
+          url: '',
+          base: i.base,
+          draft: i.draft,
+          createdAt: new Date().toISOString(),
+          reused: false,
+        },
       };
     },
   };
@@ -194,7 +196,12 @@ export function proc(keys: string[], hooks: Hooks = {}) {
       analysis: {
         analyse: async (_c, b, revision) => ({
           analysis: { status: 'success', projectKey: 'k', branch: b, revision, analysisId: 'a' },
-          qualityGate: { status: 'passed', sonarStatus: 'OK', conditions: [], retrievedAt: '' },
+          qualityGate: {
+            status: 'passed',
+            sonarStatus: 'OK',
+            conditions: [],
+            retrievedAt: new Date().toISOString(),
+          },
         }),
       },
       checkIssueResolved: async (p, _ws, a) => {
