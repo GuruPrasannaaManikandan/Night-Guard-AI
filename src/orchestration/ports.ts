@@ -18,7 +18,6 @@ import type {
   RetrievalMeta,
   RiskAssessment,
 } from '../contracts/maintenance.js';
-import type { RecoveryRecord } from '../contracts/persistence.js';
 import type { RepairExecution, TirionResult } from '../contracts/repair.js';
 import type { BranchInfo, RepositoryContext, ScanResult } from '../contracts/repository.js';
 import type { Task, TaskState } from '../contracts/tasks.js';
@@ -32,28 +31,10 @@ import type {
 import type { Workspace } from '../contracts/workspace.js';
 import type { MorningReport } from '../contracts/report.js';
 
-// ---- Deeraj (doc 03) ----
-export interface RetryDecision {
-  retry: boolean;
-  delayMs: number;
-  reason: string;
-  nextState: 'retry_pending' | 'failed' | 'awaiting_human_review';
-}
-export interface RetryPolicy {
-  decide(error: NightGuardError, attempt: number, maxAttempts: number): RetryDecision;
-}
-export interface DedupDecision {
-  taskId: TaskId;
-  action: 'created' | 'linked_existing' | 'skipped_completed';
-  existingState?: TaskState;
-}
-export interface TaskRegistry {
-  upsert(runId: RunId, candidate: Task): Promise<DedupDecision>;
-}
-export interface RecoveryService {
-  plan(runId: RunId): Promise<Result<RecoveryRecord>>;
-  apply(record: RecoveryRecord): Promise<void>;
-}
+// ---- Deeraj (doc 03) ---- implemented: re-exported from the owner's modules.
+export type { RetryDecision, RetryPolicy } from '../recovery/RetryPolicy.js';
+export type { DedupDecision, TaskRegistry } from '../persistence/TaskRegistry.js';
+export type { RecoveryService } from '../recovery/RecoveryService.js';
 export interface WorkspaceManager {
   create(task: Task, baseSha: string): Promise<Result<Workspace>>;
   reset(ws: Workspace): Promise<void>;
