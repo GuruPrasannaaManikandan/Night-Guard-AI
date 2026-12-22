@@ -221,6 +221,7 @@ describe('F77/F76: shutdown and liveness across processes', () => {
     const c = foreground(s.root, { tirionScript: LONG_TIRION, heartbeatMs: 100 });
     const runId = await runIdIn(s.runsDir);
     await until(async () => {
+      if (c.p.exitCode !== null) throw new Error(`the run ended early (exit ${c.p.exitCode}): ${c.stderr()}`);
       const r = await s.status(400).status(runId);
       return r.ok && r.value.heartbeatAt && r.value.state === 'running' ? r : null;
     });

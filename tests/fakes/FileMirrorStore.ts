@@ -14,6 +14,7 @@ import type { RunState } from '../../src/contracts/persistence.js';
 import { makeError } from '../../src/core/errors.js';
 import { MemoryStateStore } from './MemoryStateStore.js';
 
+const SHARING_ERRORS = new Set(['EPERM', 'EACCES', 'EBUSY']);
 function atomicWrite(path: string, text: string): void {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
@@ -23,7 +24,9 @@ function atomicWrite(path: string, text: string): void {
       renameSync(tmp, path);
       return;
     } catch (err) {
-      if (i >= 20 || (err as NodeJS.ErrnoException).code !== 'EPERM') throw err; // Windows: reader has it open
+      // Windows: the reader (or a virus scanner) has it open. Waits like src/persistence/atomicWrite.ts, about 2 s.
+      if (i >= 20 || !SHARING_ERRORS.has((err as NodeJS.ErrnoException).code ?? '')) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(10 * (i + 1), 150));
     }
   }
 }
