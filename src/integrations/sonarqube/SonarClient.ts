@@ -10,6 +10,7 @@ import type { RetrievalMeta, SonarIssue } from '../../contracts/maintenance.js';
 import type { QualityGateResult } from '../../contracts/verification.js';
 import { NightGuardFailure, fail, makeError, ok } from '../../core/errors.js';
 import {
+  BranchListSchema,
   CeTaskSchema,
   ComponentShowSchema,
   IssuesSearchSchema,
@@ -58,6 +59,8 @@ export interface CeTaskStatus {
   status: 'PENDING' | 'IN_PROGRESS' | 'SUCCESS' | 'FAILED' | 'CANCELED';
   analysisId?: string;
 }
+/** `SHORT`: SonarQube lists only the issues that are new on the branch. `LONG`: it lists all of them. */
+export type SonarBranchType = 'SHORT' | 'LONG' | 'unknown';
 export interface QualityGateQuery {
   analysisId?: string;
   projectKey?: string;
@@ -70,6 +73,8 @@ export interface SonarClient {
   searchIssues(q: IssueQuery): Promise<Result<{ issues: SonarIssue[]; meta: RetrievalMeta }>>;
   getRule(key: string): Promise<Result<SonarRule>>;
   getCeTask(id: string): Promise<Result<CeTaskStatus>>;
+  /** `undefined` when the branch was never analysed. An issue search answers "0 issues" for such a branch. */
+  getBranchType(name: string): Promise<Result<SonarBranchType | undefined>>;
   getQualityGate(q: QualityGateQuery): Promise<Result<QualityGateResult>>;
   /** The unmapped `projectStatus`; Deeraj's SonarAnalysis maps it himself (see `sonarAnalysisPort`). */
   getProjectStatus(q: QualityGateQuery): Promise<Result<RawProjectStatus>>;
@@ -204,6 +209,19 @@ export class HttpSonarClient implements SonarClient {
     if (!r.ok) return r;
     const { status, analysisId } = r.value.task;
     return ok({ status, ...(analysisId ? { analysisId } : {}) });
+  }
+
+  async getBranchType(name: string): Promise<Result<SonarBranchType | undefined>> {
+    const r = await this.get(
+      '/api/project_branches/list',
+      { project: this.o.config.projectKey },
+      'project_branches.list',
+      BranchListSchema,
+    );
+    if (!r.ok) return r;
+    const branch = r.value.branches.find((b) => b.name === name);
+    if (!branch) return ok(undefined);
+    return ok(branch.type === 'SHORT' || branch.type === 'LONG' ? branch.type : 'unknown');
   }
 
   async getProjectStatus(q: QualityGateQuery): Promise<Result<RawProjectStatus>> {
