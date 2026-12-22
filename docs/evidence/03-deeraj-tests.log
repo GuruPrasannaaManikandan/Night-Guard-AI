@@ -1,0 +1,92 @@
+
+ RUN  v5.1.2 G:/NightGuard/ng-integrate
+
+ ✓ tests/persistence/FileStateStore.test.ts > FileStateStore (F63) > creates, updates atomically and reloads identical state in a fresh instance 125ms
+ ✓ tests/persistence/FileStateStore.test.ts > FileStateStore (F63) > refuses invalid mutations without touching disk 70ms
+ ✓ tests/persistence/FileStateStore.test.ts > FileStateStore (F63) > corrupt JSON → STATE_CORRUPT, other schemaVersion → STATE_INCOMPATIBLE, never reset 110ms
+ ✓ tests/persistence/FileStateStore.test.ts > FileStateStore (F63) > events: seq monotonic across restarts; truncated tail discarded with warning; mid-file garbage fatal 163ms
+ ✓ tests/recovery/RecoveryService.test.ts > RecoveryService (F65, F67, F68) through the real TaskStateMachine > pull-the-plug: completed kept; assigned/running/retry_pending requeued with correct attempts 577ms
+ ✓ tests/persistence/FileStateStore.test.ts > FileStateStore (F63) > a crash that lost only the newline, or cut a history line, does not corrupt the log on the next append 147ms
+ ✓ tests/recovery/RecoveryService.test.ts > RecoveryService (F65, F67, F68) through the real TaskStateMachine > running task on its last attempt → failed (retries_exhausted), never a 3rd attempt 419ms
+ ✓ tests/recovery/RecoveryService.test.ts > RecoveryService (F65, F67, F68) through the real TaskStateMachine > verifying with unchanged worktree plans rerun_verification; without an engine hook it falls back to restart 394ms
+ ✓ tests/recovery/RecoveryService.test.ts > RecoveryService (F65, F67, F68) through the real TaskStateMachine > marked PR + persisted accepted result → interrupted → accepted (reconcile_pr, pr.reused), not re-run 379ms
+ ✓ tests/persistence/FileStateStore.test.ts > FileStateStore (F63) > load() running alongside updates and events loses nothing and repeats no seq 1341ms
+ ✓ tests/recovery/RecoveryService.test.ts > RecoveryService (F65, F67, F68) through the real TaskStateMachine > PR without accepted result, or without marker → awaiting_human_review (never blindly restarted) 470ms
+ ✓ tests/persistence/FileStateStore.test.ts > FileStateStore (F63) > an update succeeds while another process briefly holds state.json open (Windows sharing) 345ms
+ ✓ tests/recovery/RecoveryService.test.ts > RecoveryService (F65, F67, F68) through the real TaskStateMachine > refuses while the owning pid is alive (RUN_LOCKED) 79ms
+ ✓ tests/recovery/RecoveryService.test.ts > RecoveryService (F65, F67, F68) through the real TaskStateMachine > corrupt state.json → checkpoint snapshot + replayed events; no checkpoint → RECOVERY_UNSAFE 727ms
+ ✓ tests/persistence/FileStateStore.test.ts > FileStateStore (F63) > serialises concurrent updates per run 1124ms
+ ✓ tests/persistence/FileStateStore.test.ts > FileStateStore (F63) > writeArtifact is atomic, readable, and cannot escape the run dir 55ms
+ ✓ tests/persistence/FileStateStore.test.ts > Checkpoints (F64) > increasing seqs, valid snapshot hash, completed/pending split, checkpoint.written events 168ms
+ ✓ tests/persistence/FileStateStore.test.ts > Checkpoints (F64) > skips a checkpoint whose snapshot hash does not match 166ms
+ ✓ tests/persistence/FileStateStore.test.ts > Checkpoints (F64) > checkpoint directory unusable (any OS) → CHECKPOINT_WRITE_FAILED + checkpoint.failed 114ms
+ ↓ tests/persistence/FileStateStore.test.ts > Checkpoints (F64) > read-only dir → CHECKPOINT_WRITE_FAILED + checkpoint.failed
+ ✓ tests/persistence/FileStateStore.test.ts > History (F70) and run index > keeps every attempt across retries and lists runs with their state 105ms
+ ✓ tests/persistence/FileStateStore.test.ts > TaskRegistry (F66) and IdempotencyLedger (F71) > dedupes within a run and skips tasks completed with a PR in an earlier run 107ms
+ ✓ tests/persistence/FileStateStore.test.ts > TaskRegistry (F66) and IdempotencyLedger (F71) > ledger survives restart and runs an op once 20ms
+ ✓ tests/persistence/FileStateStore.test.ts > RetryPolicy (F69) > backs off 30 s / 120 s and stops at the limit with retries_exhausted 1ms
+ ✓ tests/persistence/FileStateStore.test.ts > RetryPolicy (F69) > non-retryable never retried; safety → awaiting_human_review; hard max 5 0ms
+ ✓ tests/verification/CommandRunner.test.ts > CommandRunner (F54, F78) > captures exit codes and output to files 374ms
+ ✓ tests/verification/checks.test.ts > Build (F54) > passed / failed / timed_out / skipped 15ms
+ ✓ tests/verification/checks.test.ts > Test output parsing (F24, F55) > parses JUnit 2ms
+ ✓ tests/verification/checks.test.ts > Test output parsing (F24, F55) > parses vitest and jest summary lines 1ms
+ ✓ tests/verification/checks.test.ts > Test output parsing (F24, F55) > missing output is never "all passed"; crash is crashed 17ms
+ ✓ tests/verification/checks.test.ts > Regression (F56) > new failures = candidate − baseline; fixed tracked 21ms
+ ✓ tests/verification/checks.test.ts > SonarQube analysis + quality gate (F57, F58) > maps gate statuses 3ms
+ ✓ tests/verification/checks.test.ts > SonarQube analysis + quality gate (F57, F58) > parses report-task.txt 1ms
+ ✓ tests/verification/checks.test.ts > SonarQube analysis + quality gate (F57, F58) > polls CE until SUCCESS then fetches the gate 20ms
+ ✓ tests/verification/checks.test.ts > SonarQube analysis + quality gate (F57, F58) > FAILED → failed; HTTP error on gate → unavailable; timeout → unavailable 34ms
+ ✓ tests/verification/checks.test.ts > SonarQube analysis + quality gate (F57, F58) > scanner gets SONAR_TOKEN via secretEnv only 4ms
+ ✓ tests/verification/checks.test.ts > SonarQube analysis + quality gate (F57, F58) > falls back to pull_request analysis when the branch scan fails and a PR exists 9ms
+ ✓ tests/verification/checks.test.ts > Flaky tests (F24–F26) > reruns exactly N times with distinct executionIds; > hard max throws 4ms
+ ✓ tests/verification/checks.test.ts > Flaky tests (F24–F26) > classifies deterministic, flaky (seeded), and insufficient evidence 1ms
+ ✓ tests/verification/CommandRunner.test.ts > CommandRunner (F54, F78) > kills on timeout 1064ms
+ ✓ tests/verification/CommandRunner.test.ts > CommandRunner (F54, F78) > caps output 228ms
+ ✓ tests/verification/CommandRunner.test.ts > CommandRunner (F54, F78) > rejects shell metacharacters with CONFIG_INVALID; parses quotes 8ms
+ ✓ tests/verification/CommandRunner.test.ts > CommandRunner (F54, F78) > never forwards tokens to children 268ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > accepts only when every check passes 11ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with isolation_violated 1ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with isolation_violated 1ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with isolation_violated 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with build_failed 1ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with build_failed 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with tests_failed 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with tests_failed 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with tests_unavailable 1ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with regression_detected 1ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with regression_detected 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with analysis_unavailable 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with analysis_unavailable 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with quality_gate_failed 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with quality_gate_unavailable 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with quality_gate_unavailable 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with issue_not_resolved 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with issue_resolution_inconclusive 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects with revision_mismatch 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > all 2^6 combinations: accepted only with zero failures, one reason per failing check 8ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > rejects when evidence revision differs from worktree HEAD 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > build skipped is OK only when the plan says skip 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > optional tests unavailable do not block 0ms
+ ✓ tests/verification/AcceptancePolicy.test.ts > AcceptancePolicy (F59, F60) > collects one reason per failing condition 0ms
+ ✓ tests/verification/workspace-pr.test.ts > WorkspaceManager (F61) > isolated worktree; main checkout and default branch untouched; out-of-scope detected; commit only when accepted 6488ms
+ ✓ tests/recovery/checkRecovery.test.ts > pull-the-plug criteria (doc 03 §9 a, b, d) > all pass on a clean recovery 4ms
+ ✓ tests/recovery/checkRecovery.test.ts > pull-the-plug criteria (doc 03 §9 a, b, d) > (a) fails when an accepted task is re-executed after recovery 1ms
+ ✓ tests/recovery/checkRecovery.test.ts > pull-the-plug criteria (doc 03 §9 a, b, d) > (b) fails when the interrupted task kept its old attempt number 1ms
+ ✓ tests/recovery/checkRecovery.test.ts > pull-the-plug criteria (doc 03 §9 a, b, d) > (d) fails when the report differs from the recovery record, or is missing 1ms
+ ✓ tests/recovery/checkRecovery.test.ts > pull-the-plug criteria (doc 03 §9 a, b, d) > fails (a) without a recovery.started event 0ms
+ ✓ tests/verification/workspace-pr.test.ts > WorkspaceManager (F61) > push twice pushes once (ledger), never forces, and refuses a non-repair branch (F71) 2207ms
+ ✓ tests/verification/workspace-pr.test.ts > WorkspaceManager (F61) > ISOLATION_FAILED when the worktree dir already exists 684ms
+ ✓ tests/verification/workspace-pr.test.ts > VerificationPipeline (F54–F60) on a real worktree > runs every check, decides, persists the result artifact and emits verify.* events 2652ms
+ ✓ tests/verification/workspace-pr.test.ts > PrService (F62, F71) > guard: needs accepted task AND persisted accepted result 88ms
+ ✓ tests/verification/workspace-pr.test.ts > PrService (F62, F71) > creates once (draft, verification table, marker), then reuses via ledger; emits pr.created / pr.reused 65ms
+ ✓ tests/verification/workspace-pr.test.ts > PrService (F62, F71) > existing PR without the marker is never reused or duplicated (ILLEGAL_STATE) 37ms
+ ✓ tests/verification/workspace-pr.test.ts > PrService (F62, F71) > reuses an existing marked PR found on GitHub, with its canonical URL 42ms
+
+ Test Files  7 passed (7)
+      Tests  79 passed | 1 skipped (80)
+   Start at  16:23:35
+   Duration  13.43s (tests 86%, import 12%, transform 1%)
+
+    Isolate  7 workers spawned · ~523ms startup each (spawn + environment, per file)
+             at least ~697ms faster with isolate: false — reuses workers across files instead of one per file
+

@@ -61,7 +61,7 @@ Facts below were read from official sources on 2026-12-21. Anything marked **V-x
 | `result-json` fields: `final_text`, `outcome.status` (`completed|incomplete|failed|cancelled`), `session_id`, `usage`, `structured_output`, `incomplete.had_tool_successes`. Stdout carries only the final answer; tool calls/warnings go to stderr. | same |
 | Auth: `tirion auth login`, `tirion auth set <PROVIDER>`, `tirion auth status`; provider profiles in TOML with `source = "environment"`; CI uses `TIRION_CREDENTIALS_JSON`; without a provider the run ends `error: no provider is configured`. | tirioncode.com/reference/models/credentials |
 
-**Open:** V-TI-01 that `--mode build` with default access level writes files under `--cd` in headless mode without asking (and the exact `--access` values) · V-TI-02 whether `--format result-json` + `--result-file` can be combined, or whether stdout must be captured · V-TI-03 Tirion's own git behaviour (does it ever commit or switch branch?) — NightGuard treats any branch change or commit by Tirion as `CHANGE_OUT_OF_SCOPE`.
+**Checked on Tirion 0.6.0.998** ([transcript](../evidence/spikes/tirion-cli.md)): V-TI-01 `--mode build` with the default access edits files under `--cd` without asking, and a write outside it is a `permission_fail` · V-TI-02 `--format result-json` and `--result-file` work together; the path must be absolute · V-TI-03 a run that edits a file makes no commit and switches no branch by itself; NightGuard still treats any branch change or commit as `CHANGE_OUT_OF_SCOPE`. These runs used the real CLI with a scripted model, so they do not show the quality of a repair.
 
 ### 2.3 SonarQube Cloud
 

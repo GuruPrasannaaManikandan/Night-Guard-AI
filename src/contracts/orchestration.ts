@@ -1,4 +1,18 @@
-import type { AgentId, ISODateTime, NightGuardError, RunId, TaskId, TaskState } from './common.js';
+/**
+ * Session, workflow, agents — INTEGRATION_MATRIX §7.3. Producer: Prasannaa.
+ * D1: AgentMessage.taskId is a WorkItemId; DiscoveryCycle. D12: ExecutionLimits, RunProgress.
+ * (Recommended options from the contract review package, pending four-way confirmation.)
+ */
+import type {
+  AgentId,
+  DiscoveryTaskId,
+  ISODateTime,
+  NightGuardError,
+  RunId,
+  TaskId,
+  WorkItemId,
+} from './common.js';
+import type { TaskState } from './tasks.js';
 
 export type SessionState =
   | 'starting'
@@ -10,18 +24,6 @@ export type SessionState =
   | 'recovering'
   | 'completed'
   | 'failed';
-
-export type WorkflowKind = 'tech_debt' | 'pr_monitoring' | 'flaky_tests' | 'dependencies';
-
-export interface RunOptions {
-  unattended: boolean;
-  detach: boolean;
-  maxDurationMinutes: number; // default 480, max 720
-  maxTasks: number; // default 20
-  dryRun: boolean; // plan only, no Tirion
-  startAt?: ISODateTime;
-  workflows: WorkflowKind[];
-}
 
 export interface MaintenanceSession {
   runId: RunId;
@@ -36,6 +38,17 @@ export interface MaintenanceSession {
   resumedFrom?: { checkpointId: string; at: ISODateTime }[];
 }
 
+export interface RunOptions {
+  unattended: boolean;
+  detach: boolean;
+  maxDurationMinutes: number; // default 480, max 720
+  maxTasks: number; // default 20
+  dryRun: boolean; // plan only, no Tirion
+  startAt?: ISODateTime;
+  workflows: WorkflowKind[];
+}
+export type WorkflowKind = 'tech_debt' | 'pr_monitoring' | 'flaky_tests' | 'dependencies';
+
 export interface Workflow {
   workflowId: string; // `${runId}:${kind}`
   runId: RunId;
@@ -45,53 +58,75 @@ export interface Workflow {
 }
 
 export type AgentState =
-  | 'initialising'
-  | 'idle'
-  | 'running'
-  | 'completed'
-  | 'failed'
-  | 'interrupted'
-  | 'stale';
+  'initialising' | 'idle' | 'running' | 'completed' | 'failed' | 'interrupted' | 'stale';
+export type AgentRole =
+  'Repository Scout' | 'Intelligence and Planning' | 'Repair' | 'Verification' | 'Reporting';
 
 export interface AgentDescriptor {
   agentId: AgentId;
-  role: 'Repository Scout' | 'Intelligence and Planning' | 'Repair' | 'Verification' | 'Reporting';
+  role: AgentRole;
   omegaKind: 'agent' | 'subagent_profile';
-  model?: string; // e.g. 'openai:gpt-…' from OMEGA_MODEL
+  model?: string;
   tools: string[];
 }
 
+/** D11: no `role` (read it from AgentDescriptor); `stale` is computed on read, never persisted. */
 export interface AgentStatusRecord {
   agentId: AgentId;
   status: AgentState;
-  currentTaskId?: TaskId;
+  currentTaskId?: WorkItemId;
   lastError?: NightGuardError;
   updatedAt: ISODateTime;
 }
 
+export type AgentMessageType = 'stage_output' | 'stage_failed' | 'needs_human' | 'uncertain' | 'ack';
 export interface AgentMessage<P = unknown> {
   messageId: string; // ULID
   runId: RunId;
-  taskId: TaskId;
+  taskId: WorkItemId; // D1
   correlationId: string; // = executionId
   from: AgentId;
   to: AgentId;
-  type: 'stage_output' | 'stage_failed' | 'needs_human' | 'uncertain' | 'ack';
+  type: AgentMessageType;
   payload: P;
   sentAt: ISODateTime;
 }
 
+/** D1: one scout + planner cycle; lives in RunState.discoveries, never in RunState.tasks. */
+export interface DiscoveryCycle {
+  discoveryTaskId: DiscoveryTaskId;
+  runId: RunId;
+  cycle: number; // starts at 1
+  state: 'running' | 'completed' | 'failed' | 'interrupted';
+  startedAt: ISODateTime;
+  endedAt?: ISODateTime;
+  createdTaskIds: TaskId[];
+  linkedTaskIds: TaskId[];
+  error?: NightGuardError;
+}
+
+/** D12: effective limits (config `limits` + tirion/omega timeouts), F43/F78 input. */
+export interface ExecutionLimits {
+  maxConcurrentTasks: number; // default 1, max 3
+  maxTasksPerRun: number; // default 20, max 100
+  maxAttempts: number; // default 2, max 5
+  maxDurationMinutes: number; // default 480, max 720
+  rediscoverEveryMinutes: number; // default 60
+  stopWhenIdle: boolean;
+  tirionTimeoutSec: number; // default 900, max 3600
+  commandTimeoutSec: number; // default 600
+  verificationTimeoutSec: number; // one whole verification; derived from its steps' limits (C25)
+  omegaMaxRunDurationMs: number; // default 600000
+  maxHandoffs: number; // default 1
+}
+
+/** D12: F76 status snapshot, rendered by Agneay's `nightguard status`. */
 export interface RunProgress {
   runId: RunId;
   state: SessionState;
-  startedAt: ISODateTime;
-  endedAt?: ISODateTime;
   activeTaskIds: TaskId[];
   counts: Record<TaskState, number>;
-  totalTasks: number;
   agents: AgentStatusRecord[];
   heartbeatAt?: ISODateTime;
-  heartbeatAgeMs?: number;
   stale: boolean;
-  lastError?: NightGuardError;
 }

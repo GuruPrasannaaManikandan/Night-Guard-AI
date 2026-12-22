@@ -1,8 +1,10 @@
+/**
+ * Verification — INTEGRATION_MATRIX §7.7. Producer: Deeraj (transcribed, not implemented here).
+ */
 import type { ISODateTime, NightGuardError, TaskId } from './common.js';
 import type { VerificationRequirements } from './maintenance.js';
 
 export type CheckStatus = 'passed' | 'failed' | 'skipped' | 'unavailable' | 'timed_out' | 'pending';
-
 export interface CommandResult {
   command: string;
   cwd: string;
@@ -13,14 +15,12 @@ export interface CommandResult {
   stderrPath: string;
   timedOut: boolean;
 }
-
 export interface BuildResult {
   status: CheckStatus;
   reason?: string;
   command?: CommandResult;
   revision: string;
 }
-
 export interface TestResult {
   status: CheckStatus;
   reason?: string;
@@ -29,7 +29,6 @@ export interface TestResult {
   failingTests?: string[];
   revision: string;
 }
-
 export interface RegressionResult {
   status: CheckStatus;
   baselineAvailable: boolean;
@@ -38,7 +37,6 @@ export interface RegressionResult {
   fixed: string[];
   revision: string;
 }
-
 export interface AnalysisResult {
   status: 'success' | 'failed' | 'pending' | 'unavailable';
   ceTaskId?: string;
@@ -50,7 +48,6 @@ export interface AnalysisResult {
   dashboardUrl?: string;
   error?: NightGuardError;
 }
-
 export interface QualityGateResult {
   status: 'passed' | 'failed' | 'pending' | 'unavailable';
   sonarStatus?: 'OK' | 'ERROR' | 'NONE' | 'WARN';
@@ -58,7 +55,6 @@ export interface QualityGateResult {
   analysisId?: string;
   retrievedAt: ISODateTime;
 }
-
 export interface IssueResolutionCheck {
   issueId: string;
   taskId: TaskId;
@@ -66,7 +62,6 @@ export interface IssueResolutionCheck {
   resolved: 'yes' | 'no' | 'inconclusive';
   evidence: string;
 }
-
 export interface VerificationEvidence {
   taskId: TaskId;
   revision: string;
@@ -84,17 +79,15 @@ export interface VerificationEvidence {
   qualityGate: QualityGateResult;
   issueResolution: IssueResolutionCheck;
 }
-
 export interface VerificationResult {
   taskId: TaskId;
   executionId: string;
   revision: string;
   decision: 'accepted' | 'rejected';
-  reasons: string[]; // non-empty when rejected
+  reasons: string[];
   evidence: VerificationEvidence;
   decidedAt: ISODateTime;
 }
-
 export interface PullRequestRef {
   number: number;
   url: string;
@@ -104,14 +97,6 @@ export interface PullRequestRef {
   createdAt: ISODateTime;
   reused: boolean;
 }
-
-export interface CheckResult {
-  name: string;
-  checkRunId: number;
-  status: 'success' | 'failure' | 'cancelled' | 'pending' | 'skipped' | 'unknown';
-  detailsUrl?: string;
-}
-
 export interface PullRequestRecord {
   number: number;
   title: string;
@@ -123,4 +108,10 @@ export interface PullRequestRecord {
   headSha: string;
   updatedAt: ISODateTime;
   checks?: CheckResult[];
+}
+export interface CheckResult {
+  name: string;
+  checkRunId: number;
+  status: 'success' | 'failure' | 'cancelled' | 'pending' | 'skipped' | 'unknown';
+  detailsUrl?: string;
 }

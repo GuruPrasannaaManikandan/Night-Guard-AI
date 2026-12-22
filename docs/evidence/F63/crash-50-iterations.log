@@ -1,0 +1,10 @@
+
+ RUN  v5.1.2 G:/NightGuard/ng-integrate
+
+ ✓ tests/crash/stateStore.crash.test.ts > FileStateStore atomicity under SIGKILL (F63) > every load after a random kill is valid (50 iterations) 58468ms
+
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+   Start at  14:29:15
+   Duration  59.25s (tests 99%)
+

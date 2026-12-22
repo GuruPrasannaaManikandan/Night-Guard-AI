@@ -1,0 +1,40 @@
+{
+  "paging": { "pageIndex": 1, "pageSize": 500, "total": 3 },
+  "issues": [
+    {
+      "key": "AZ1",
+      "rule": "typescript:S1128",
+      "type": "CODE_SMELL",
+      "severity": "MINOR",
+      "impacts": [{ "softwareQuality": "MAINTAINABILITY", "severity": "LOW" }],
+      "component": "org_demo:src/a.ts",
+      "line": 1,
+      "textRange": { "startLine": 1, "endLine": 1, "startOffset": 0, "endOffset": 10 },
+      "message": "Remove this unused import of 'x'.",
+      "status": "OPEN",
+      "effort": "5min",
+      "tags": ["unused"],
+      "creationDate": "2026-12-21T10:00:00+0000",
+      "updateDate": "2026-12-21T10:00:00+0000"
+    },
+    {
+      "key": "AZ2",
+      "rule": "typescript:S5852",
+      "impacts": [{ "softwareQuality": "SECURITY", "severity": "HIGH" }],
+      "component": "org_demo:src/b.ts",
+      "line": 7,
+      "message": "Make sure the regex is safe.",
+      "status": "OPEN",
+      "tags": []
+    },
+    {
+      "key": "AZ3",
+      "rule": "typescript:S0000",
+      "component": "org_demo:src/c.ts",
+      "message": "No type, no impacts.",
+      "status": "OPEN",
+      "tags": []
+    }
+  ],
+  "components": [{ "key": "org_demo:src/a.ts", "path": "src/a.ts" }]
+}
