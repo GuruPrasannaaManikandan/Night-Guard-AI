@@ -213,11 +213,19 @@ export function composeRun(i: ComposeInput, deps: CliDeps): ComposedRun {
     bus,
     redactor,
     detectedCommands: detected,
+    analysis: () => sonarAnalysis,
   });
 
   const runner = new NodeCommandRunner();
   const builds = new BuildVerifier(runner);
   const tests = new TestVerifier(runner, junitPath);
+  const sonarAnalysis = new SonarAnalysis(runner, sonarAnalysisPort(techDebt.sonar), {
+    organization: config.sonar.organization,
+    projectKey: config.sonar.projectKey,
+    hostUrl: config.sonar.baseUrl,
+    qualityGateTimeoutSec: config.verification.qualityGateTimeoutSec,
+    sonarToken: env.SONAR_TOKEN ?? '',
+  });
   const verification = new VerificationPipeline({
     store,
     bus,
@@ -227,13 +235,7 @@ export function composeRun(i: ComposeInput, deps: CliDeps): ComposedRun {
     build: builds,
     tests,
     regression: new RegressionVerifier((id) => join(runsDir, id, 'verification', 'baseline.json')),
-    analysis: new SonarAnalysis(runner, sonarAnalysisPort(techDebt.sonar), {
-      organization: config.sonar.organization,
-      projectKey: config.sonar.projectKey,
-      hostUrl: config.sonar.baseUrl,
-      qualityGateTimeoutSec: config.verification.qualityGateTimeoutSec,
-      sonarToken: env.SONAR_TOKEN ?? '',
-    }),
+    analysis: sonarAnalysis,
     checkIssueResolved: (plan, ws, analysis) => techDebt.repair.checkIssueResolved(plan, ws, analysis),
     policy: new DefaultAcceptancePolicy(),
     commands: {

@@ -367,8 +367,18 @@ export class World {
         return send({ task: { id: 'CE1', status: 'SUCCESS', analysisId: 'AN1' } });
       case '/api/qualitygates/project_status':
         return send({ projectStatus: { status: 'OK', conditions: [] } });
+      case '/api/project_branches/list':
+        return send({
+          branches: [
+            { name: 'main', isMain: true, type: 'LONG' },
+            ...[...this.analysed.keys()].map((name) => ({ name, isMain: false, type: branchType(name) })),
+          ],
+        });
       case '/api/issues/search': {
         const on = p('branch');
+        // As SonarQube Cloud does: a short-lived branch does not list the issues it shares with main.
+        if (on && branchType(on) === 'SHORT')
+          return send({ paging: { total: 0 }, issues: [], components: [] });
         const known = on ? this.analysed.get(on) : undefined;
         if (on && !known) return send({ errors: [{ msg: `no branch ${on}` }] }, 404);
         const issues = open((f) => this.git('show', `main:${f}`))
@@ -438,6 +448,8 @@ export class World {
     send({ message: 'Not Found' }, 404);
   }
 }
+
+const branchType = (name: string) => (name.startsWith('nightguard-full/') ? 'LONG' : 'SHORT');
 
 interface ModelRequest {
   tools?: { name: string }[];
