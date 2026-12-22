@@ -18,6 +18,8 @@ export interface GitHubRepository {
   defaultBranch: string;
   private: boolean;
   htmlUrl: string;
+  /** What the token may do here, when GitHub says so (F02). */
+  permissions?: { admin?: boolean; maintain?: boolean; push?: boolean; triage?: boolean; pull?: boolean };
 }
 export interface BranchInfo {
   current: string | null;
@@ -30,11 +32,12 @@ export interface BranchInfo {
   repairBranches: string[];
   source: 'github' | 'origin_head' | 'config';
 }
+export type ManifestKind = 'npm' | 'maven' | 'gradle' | 'python' | 'go' | 'sonar' | 'other';
 export interface ScanResult {
   rootPath: string;
   scannedAt: ISODateTime;
   files: { path: string; sizeBytes: number; language?: string }[];
-  manifests: { path: string; kind: 'npm' | 'maven' | 'gradle' | 'python' | 'go' | 'sonar' | 'other' }[];
+  manifests: { path: string; kind: ManifestKind }[];
   projectTypes: string[];
   detectedCommands: { build?: string; test?: string };
   warnings: NightGuardError[];
@@ -45,4 +48,16 @@ export interface RepositoryConfig {
   exclude: string[];
   protectedPaths: string[];
   defaultBranchOverride?: string;
+}
+
+/** F05 repository health. A value that could not be measured is null, never 0. */
+export interface RepositoryHealthItem {
+  metric: string;
+  value: number | string | boolean | null;
+  status: 'measured' | 'unavailable' | 'not_configured';
+  source: string;
+}
+export interface RepositoryHealth {
+  generatedAt: ISODateTime;
+  items: RepositoryHealthItem[];
 }

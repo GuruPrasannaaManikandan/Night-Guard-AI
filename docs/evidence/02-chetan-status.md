@@ -7,7 +7,7 @@
 | F07, F08 | implemented | `tests/integrations/sonarqube` (real HTTP, local server) | `NG_IT_SONAR=1` with the team's project |
 | F09–F12 | implemented | `tests/maintenance` | store the test run; confirm the allow-list on demo-target (V-SQ-03) |
 | F13, F47, F49 | implemented | `tests/repair`, `tests/integrations/tirion`; real CLI with a scripted model ([transcript](spikes/tirion-cli.md)) | `NG_IT_TIRION=1` with a model provider |
-| F14 | implemented | `tests/repair` | one live check after a branch analysis (V-SQ-02) |
+| F14 | implemented | `tests/repair` | a live check through NightGuard ([branch types](spikes/sonar-branches.md)) |
 | F15, F48, F50–F53 | implemented | `tests/repair`, `tests/integrations/tirion` | F15 with Deeraj's `FileStateStore` |
 | F31–F33, F38 | implemented | `tests/dependencies`; live npm run passed on 2026-12-22 (`NG_IT_NPM=1`) | store the test run |
 | F34–F37 | deferred (P2) | none | reported as `dependencies_updates: not_attempted` |
@@ -31,6 +31,7 @@ NG_IT_NPM=1 pnpm vitest run tests/live/dependencies.live.test.ts
 ## For the other owners
 
 - **Prasannaa:** `ports.ts` now re-exports these types from the owning modules, as its header asks. `createTechDebtServices()` returns the services for `RunServices`. The engine already appends the repair `AttemptRecord`, so `RepairService` does not append a second one (F15).
+- **Whoever wires the services:** pass `analysis: () => sonarAnalysis` to `createTechDebtServices()`. F14 needs it for a second scan ([why](spikes/sonar-branches.md)); without it every repair on a short-lived branch ends as `issue_resolution_inconclusive`. The SonarQube project also needs the branch pattern given there.
 - **Deeraj:** `SonarAnalysis` maps the raw gate status itself, while doc 02 returns a mapped `QualityGateResult`. Pass `sonarAnalysisPort(client)`; passing the client directly would read every gate as `unavailable`. In the pull-request fallback, `AnalysisResult.pullRequest` is not set, so `checkIssueResolved` would query the branch; please set it.
 - **Agneay:** `doctor` can use `HttpSonarClient.validateAuth()` / `getProject()` and `CliTirionAdapter.preflight()`. `monitorDependencies(scan)` returns the section for `MorningReport.dependencies`.
 - **Error routing:** for `TIRION_PERMISSION_DENIED` and `CHANGE_OUT_OF_SCOPE`, `awaiting_human_review` comes from `RetryPolicy` through the `safety` category.

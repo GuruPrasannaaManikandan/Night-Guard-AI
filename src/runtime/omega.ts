@@ -7,6 +7,7 @@
  *   - DurableRunController({ runtime: app.runtime, store, maxRunDurationMs }).submit(agent.spec, …) + dispatch
  *   - SubagentSupervisor + createShellSubagentProfile + LocalSandbox; statuses succeeded|failed|timed_out|cancelled
  */
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import {
   DurableRunController,
@@ -127,6 +128,45 @@ export interface OmegaRuntimeHandle {
   dispose(): Promise<void>;
 }
 
+type SandboxCommand = Parameters<LocalSandbox['run']>[0];
+/** Omega's hook to learn the process id of a command (sandbox.js, 1.9.0). */
+const SPAWN_OBSERVER = Symbol.for('omega.sandbox.spawn-observer');
+
+/**
+ * Omega ends the whole process group of a command on POSIX, but on Windows only the process it started. What a
+ * coding agent had started (a shell, a test run) would go on working in the worktree. Here the whole tree ends,
+ * before Omega ends its root: afterwards the children could no longer be found.
+ */
+class TreeSandbox extends LocalSandbox {
+  override async run(command: SandboxCommand): ReturnType<LocalSandbox['run']> {
+    if (process.platform !== 'win32') return super.run(command);
+    let pid: number | undefined;
+    let timedOut = false;
+    const endTree = () => {
+      if (pid !== undefined)
+        spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    };
+    const observed = { ...command, [SPAWN_OBSERVER]: (s: { pid?: number }) => void (pid = s.pid) };
+    const { signal, timeoutMs } = command;
+    const timer = timeoutMs
+      ? setTimeout(() => {
+          timedOut = true;
+          endTree();
+        }, timeoutMs * 0.99)
+      : undefined;
+    signal?.addEventListener('abort', endTree, { once: true });
+    process.once('exit', endTree);
+    try {
+      const result = await super.run(observed);
+      return timedOut ? { ...result, timedOut } : result;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', endTree);
+      process.off('exit', endTree);
+    }
+  }
+}
+
 const toOmegaTool = (t: AgentTool): ToolDefinition =>
   tool({
     name: t.name,
@@ -232,7 +272,7 @@ export function buildOmega(
         timeoutMs: l.timeoutMs,
         ...(l.env ? { env: l.env } : {}),
       });
-      const sandbox = new LocalSandbox({
+      const sandbox = new TreeSandbox({
         mode: 'local',
         root: l.root,
         inheritEnv: false,

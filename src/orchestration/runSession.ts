@@ -8,8 +8,11 @@
  *   Scheduler.waitUntil    (--start-at; session.scheduled)
  *   prepareRun             (real Omega init)          failure ⇒ SessionManager.failToStart, exit 3
  *   Heartbeat              (started before the engine, always stopped)
+ *   side workflows         (PR monitoring, dependencies, flaky tests: short and read-only, before the engine;
+ *                           without `tech_debt` they are the whole session and Omega is not started)
  *   WorkflowEngine.start   (completed ⇒ 0, stopped ⇒ 0 (doc 01 §4.8), failed ⇒ 1; also 1 when an accepted
  *                           repair has no pull request: `unpublished` names the tasks, C23)
+ *   final report           (written again from the final state: the reporter agent runs before the session ends)
  *   finally                heartbeat stopped, signal handlers removed, lock released
  *
  * Exit codes follow doc 04 §4.1 (the CLI may override them). The session never stays `starting` or
@@ -19,11 +22,11 @@
  * `recovering` → prepareRun → heartbeat → WorkflowEngine.resume, with the same shutdown handling and
  * cleanup. The CLI calls neither `plan` nor `apply` itself, except `plan` for `resume --dry-run`.
  */
-import type { NightGuardError, RunId } from '../contracts/common.js';
+import type { NightGuardError, Result, RunId } from '../contracts/common.js';
 import type { EventBus } from '../contracts/events.js';
-import type { MaintenanceSession } from '../contracts/orchestration.js';
+import type { MaintenanceSession, WorkflowKind } from '../contracts/orchestration.js';
 import type { RecoveryRecord, StateStore } from '../contracts/persistence.js';
-import { makeError, toNightGuardError } from '../core/errors.js';
+import { NightGuardFailure, fail, makeError, ok, toNightGuardError } from '../core/errors.js';
 import { Heartbeat, HEARTBEAT_INTERVAL_MS } from '../runtime/Heartbeat.js';
 import { Scheduler } from '../runtime/Scheduler.js';
 import { SessionManager } from '../runtime/SessionManager.js';
@@ -35,6 +38,12 @@ import type { EngineOutcome, WorkflowEngine } from './WorkflowEngine.js';
 
 const C = 'orchestration/runSession';
 
+/** A workflow next to the tech-debt engine (`workflows` in the configuration). It changes nothing outside runs/. */
+export interface SideWorkflow {
+  kind: Exclude<WorkflowKind, 'tech_debt'>;
+  run(signal: AbortSignal): Promise<Result<unknown>>;
+}
+
 /** What a new run and a resumed run both need. */
 interface SessionRuntimeInput {
   store: StateStore;
@@ -44,6 +53,8 @@ interface SessionRuntimeInput {
   /** <repo>/.nightguard/runs (STOP file location) */
   runsDir: string;
   prepare: Omit<PrepareRunInput, 'runId' | 'bus'>;
+  /** Run when the session's options name them. */
+  sideWorkflows?: SideWorkflow[];
   heartbeatIntervalMs?: number;
   stopPollMs?: number;
   /** For tests: signal source and the forced exit on a second signal (default process / process.exit). */
@@ -71,7 +82,14 @@ export interface ResumeSessionInput extends SessionRuntimeInput {
 
 export type RunSessionOutcome =
   | { state: 'failed_to_start'; runId?: RunId; error: NightGuardError; exitCode: number }
-  | (EngineOutcome & { runId: RunId; exitCode: number; error?: NightGuardError });
+  | (EngineOutcome & {
+      runId: RunId;
+      exitCode: number;
+      error?: NightGuardError;
+      failedWorkflows?: WorkflowKind[];
+      /** The final report could not be written. */
+      reportError?: NightGuardError;
+    });
 
 /** doc 04 §4.1 */
 export function exitCodeFor(error: NightGuardError): number {
@@ -200,6 +218,8 @@ async function drive(
     ...(input.forceExit ? { forceExit: input.forceExit } : {}),
   });
   shutdown.install();
+  // For `resume` and scripts: the process that owns the run (matrix §6.2). It holds the lock by now.
+  await store.writeArtifact(runId, 'pid.json', { pid: process.pid, startedAt: new Date().toISOString() });
   let heartbeat: Heartbeat | null = null;
   let prepared: PreparedRun | null = null;
   try {
@@ -211,6 +231,13 @@ async function drive(
       }
     }
     if (stopReason) return await stoppedBeforeStart(runId, stopReason);
+
+    const failedWorkflows = await runSideWorkflows(input, runId, session.options.workflows, early.signal);
+    if (stopReason) return await stoppedBeforeStart(runId, stopReason);
+    if (!session.options.workflows.includes('tech_debt')) {
+      input.onStarted?.(runId);
+      return await endWithoutEngine(failedWorkflows);
+    }
 
     const prep = await (input.prepareRun ?? prepareRun)({ ...input.prepare, runId, bus });
     if (!prep.ok) {
@@ -231,11 +258,15 @@ async function drive(
     input.onStarted?.(runId);
     const out = await mode.launch(engine, session);
     const error = engine.crashError ?? undefined;
+    const report = await writeFinalReport(input.prepare.services, runId);
+    const incomplete = out.unpublished || failedWorkflows.length > 0 || !report.ok;
     return {
       ...out,
       runId,
-      exitCode: out.state !== 'failed' ? (out.unpublished ? 1 : 0) : error ? mode.exitCode(error) : 1,
+      exitCode: out.state !== 'failed' ? (incomplete ? 1 : 0) : error ? mode.exitCode(error) : 1,
       ...(error ? { error } : {}),
+      ...(failedWorkflows.length ? { failedWorkflows } : {}),
+      ...(report.ok ? {} : { reportError: report.error }),
     };
   } catch (err) {
     // A failure outside the engine (e.g. heartbeat or store): never leave the session starting/running.
@@ -255,6 +286,31 @@ async function drive(
     await sessions.release(session.repositoryId, runId);
   }
 
+  /** A session of side workflows only. */
+  async function endWithoutEngine(failedWorkflows: WorkflowKind[]): Promise<RunSessionOutcome> {
+    const state = failedWorkflows.length ? 'failed' : 'completed';
+    await store.update(runId, (s) => {
+      s.session.state = state;
+      s.session.endedAt = new Date().toISOString();
+    });
+    await store.writeCheckpoint(runId, 'periodic');
+    await bus.emit({
+      runId,
+      type: 'session.completed',
+      status: failedWorkflows.length ? 'failed' : 'succeeded',
+      data: { summary: { state, reason: 'workflows_done', failedWorkflows } },
+    });
+    const report = await writeFinalReport(input.prepare.services, runId);
+    return {
+      state,
+      reason: 'workflows_done',
+      runId,
+      exitCode: failedWorkflows.length || !report.ok ? 1 : 0,
+      ...(failedWorkflows.length ? { failedWorkflows } : {}),
+      ...(report.ok ? {} : { reportError: report.error }),
+    };
+  }
+
   async function stoppedBeforeStart(id: RunId, reason: string): Promise<RunSessionOutcome> {
     await store.update(id, (s) => {
       s.session.state = 'stopped';
@@ -268,5 +324,54 @@ async function drive(
       data: { reason, beforeStart: true },
     });
     return { state: 'stopped', reason, runId: id, exitCode: 0 };
+  }
+}
+
+/** Runs the selected side workflows one after the other and records each result; returns those that failed. */
+async function runSideWorkflows(
+  input: SessionRuntimeInput,
+  runId: RunId,
+  selected: readonly WorkflowKind[],
+  signal: AbortSignal,
+): Promise<WorkflowKind[]> {
+  const { store } = input;
+  const failed: WorkflowKind[] = [];
+  for (const w of input.sideWorkflows ?? []) {
+    if (!selected.includes(w.kind) || signal.aborted) continue;
+    const loaded = await store.load(runId);
+    if (!loaded.ok) throw new NightGuardFailure(loaded.error);
+    if (loaded.value.workflows.some((x) => x.kind === w.kind && x.state === 'completed')) continue; // resumed run
+    const result = await w
+      .run(signal)
+      .catch((err: unknown): Result<never> =>
+        fail(toNightGuardError(err, 'AGENT_RUN_FAILED', C, w.kind, { runId })),
+      );
+    await store.update(runId, (s) => {
+      s.workflows = s.workflows.filter((x) => x.kind !== w.kind);
+      s.workflows.push({
+        workflowId: `${runId}:${w.kind}`,
+        runId,
+        kind: w.kind,
+        state: result.ok ? 'completed' : 'failed',
+        taskIds: [],
+        ...(result.ok ? {} : { error: result.error }),
+      });
+    });
+    if (!result.ok) failed.push(w.kind);
+  }
+  return failed;
+}
+
+async function writeFinalReport(
+  services: PrepareRunInput['services'],
+  runId: RunId,
+): Promise<Result<string[]>> {
+  try {
+    const report = await services.reportBuilder.build(runId);
+    if (!report.ok) return report;
+    const written = await services.reportRenderer.renderAll(report.value);
+    return written.ok ? ok(written.value) : written;
+  } catch (err) {
+    return fail(toNightGuardError(err, 'REPORT_WRITE_FAILED', C, 'writeFinalReport', { runId }));
   }
 }

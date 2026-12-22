@@ -40,3 +40,56 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - run: pnpm validate
+
+  # The engine is killed in five states and resumed in a new process (F65, F67, F68). A job of its own: every
+  # case starts two full engine processes, which would starve the timing-sensitive tests above.
+  recovery:
+    name: kill and resume (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm exec vitest run tests/crash/engine.crash.test.ts
+        env:
+          NG_CRASH_ENGINE: '1'
+
+  # The built CLI against stand-in services: run, detach, stop, kill, resume, report.
+  e2e:
+    name: end to end (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm test:e2e

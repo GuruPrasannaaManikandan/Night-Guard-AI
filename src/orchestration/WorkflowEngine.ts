@@ -69,6 +69,8 @@ export interface WorkflowEngineDeps {
   verificationResults?: VerificationResultReader;
   stages: EngineStages;
   discoverInputs: Omit<DiscoverInputs, 'discoveryTaskId' | 'maxAttempts' | 'baseSha' | 'repositoryId'>;
+  /** false: an accepted task without a pull request is not `unpublished`. */
+  createPullRequests?: boolean;
   now?: () => number;
   tickMs?: number;
   shutdownGraceMs?: number;
@@ -413,6 +415,7 @@ export class WorkflowEngine {
     await this.d.store.update(runId, (s) => {
       if (!s.workflows.some((w) => w.kind === 'tech_debt')) {
         for (const kind of this.session.options.workflows) {
+          if (s.workflows.some((w) => w.kind === kind)) continue; // already handled by runSession
           s.workflows.push({
             workflowId: `${runId}:${kind}`,
             runId,
@@ -434,6 +437,13 @@ export class WorkflowEngine {
       if (!first && Object.keys((await this.load()).tasks).length === 0 && !this.stopReason) {
         return this.finish({ state: 'failed', reason: 'initial discovery failed' });
       }
+    }
+    if (this.session.options.dryRun && !this.stopReason) {
+      // Plan only (matrix §7.3): the tasks and plans are recorded, and nothing is repaired.
+      for (const t of Object.values((await this.load()).tasks))
+        if (t.state === 'queued')
+          await this.d.sm.transition(runId, t.taskId, 'skipped', { reason: 'dry_run' });
+      return this.finish({ state: 'completed', reason: 'dry_run' });
     }
     let nextDiscovery = this.now() + limits.rediscoverEveryMinutes * 60_000;
 
@@ -914,7 +924,7 @@ export class WorkflowEngine {
           task,
           workspace,
           verification,
-          commitMessage: `fix(nightguard): ${task.title} [${task.issueId}]`,
+          commitMessage: `fix(nightguard): ${task.title} [${taskId}]`, // matrix §6.3
         },
         this.ctx(taskId, task.attempt, executionIdOf(taskId, task.attempt, 'publish')),
       ),
@@ -922,7 +932,7 @@ export class WorkflowEngine {
     await this.recordPublish(taskId, pub);
   }
 
-  private async recordPublish(taskId: TaskId, pub: Result<PullRequestRef>): Promise<void> {
+  private async recordPublish(taskId: TaskId, pub: Result<PullRequestRef | null>): Promise<void> {
     await this.d.store.update(this.d.runId, (s) => {
       const t = s.tasks[taskId];
       if (!t) return;
@@ -930,7 +940,7 @@ export class WorkflowEngine {
         t.lastError = pub.error;
         return;
       }
-      t.pullRequest = pub.value;
+      if (pub.value) t.pullRequest = pub.value;
       if (t.lastError?.code === 'PR_CREATE_FAILED') delete t.lastError; // set by an earlier failed attempt
     });
   }
@@ -1176,7 +1186,7 @@ export class WorkflowEngine {
     const counts = this.counts(final);
     // C23: a verified repair without a pull request is not a clean success, even though the run completed.
     const unpublished = Object.values(final.tasks)
-      .filter((t) => t.state === 'accepted' && !t.pullRequest)
+      .filter((t) => t.state === 'accepted' && !t.pullRequest && this.d.createPullRequests !== false)
       .map((t) => t.taskId);
     if (unpublished.length) outcome = { ...outcome, unpublished };
     await store.update(runId, (s) => {

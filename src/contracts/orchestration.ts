@@ -55,6 +55,7 @@ export interface Workflow {
   kind: WorkflowKind;
   state: 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
   taskIds: TaskId[];
+  error?: NightGuardError; // why it is `failed` (C28)
 }
 
 export type AgentState =
@@ -115,6 +116,7 @@ export interface ExecutionLimits {
   stopWhenIdle: boolean;
   tirionTimeoutSec: number; // default 900, max 3600
   commandTimeoutSec: number; // default 600
+  verificationTimeoutSec: number; // one whole verification; derived from its steps' limits (C25)
   omegaMaxRunDurationMs: number; // default 600000
   maxHandoffs: number; // default 1
 }

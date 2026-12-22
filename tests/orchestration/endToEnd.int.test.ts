@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { executionIdOf } from '../../src/contracts/ids.js';
+import type { ExecutionLimits } from '../../src/contracts/orchestration.js';
 import type { Task } from '../../src/contracts/tasks.js';
 import type { VerificationResult } from '../../src/contracts/verification.js';
 import { makeError } from '../../src/core/errors.js';
@@ -19,7 +20,12 @@ import { fakeServices, issue } from '../fakes/services.js';
 import type { FakeOptions } from '../fakes/services.js';
 
 async function slice(
-  o: FakeOptions & { tirionTimeoutSec?: number; tirionGraceMs?: number; maxAttempts?: number } = {},
+  o: FakeOptions & {
+    tirionTimeoutSec?: number;
+    tirionGraceMs?: number;
+    maxAttempts?: number;
+    limits?: Partial<ExecutionLimits>;
+  } = {},
   adjust: (services: ReturnType<typeof fakeServices>) => void = () => undefined,
 ) {
   const h = await harness();
@@ -37,6 +43,7 @@ async function slice(
       },
     }),
     tirionTimeoutSec: o.tirionTimeoutSec ?? 900,
+    ...o.limits,
   };
   const prepared = await prepareRun({
     runId: RUN_ID,
@@ -127,6 +134,86 @@ describe('end-to-end slice on real Omega', () => {
     expect(t.lastExecutionId).toBe(executionIdOf(t.taskId, 1, 'verify'));
     expect(t.pullRequest?.number).toBe(7);
     await r.runtime.dispose();
+  });
+
+  it('a verification may take longer than one Omega run: its steps have their own limits', async () => {
+    const r = await slice({ maxAttempts: 1, limits: { omegaMaxRunDurationMs: 1_000 } }, (s) => {
+      const verify = s.verification.verify.bind(s.verification);
+      s.verification.verify = async (...a) => {
+        await new Promise((done) => setTimeout(done, 2_500)); // build, tests, scan: minutes in a real project
+        return verify(...a);
+      };
+    });
+    await r.engine.start(session());
+    expect(Object.values(r.store.states.get(RUN_ID)?.tasks ?? {})[0]?.state).toBe('accepted');
+    expect(r.store.eventsOf('limit.exceeded')).toEqual([]);
+    await r.runtime.dispose();
+  });
+
+  it('a verification past its limit is cancelled, and has stopped before the next attempt starts', async () => {
+    const log: string[] = [];
+    const r = await slice(
+      { maxAttempts: 2, limits: { omegaMaxRunDurationMs: 300, verificationTimeoutSec: 1 } },
+      (s) => {
+        s.verification.verify = (_e, _p, _ws, signal) =>
+          new Promise((_resolve, reject) => {
+            log.push('verify');
+            signal?.addEventListener('abort', () => {
+              // ending a process tree takes a moment
+              setTimeout(() => (log.push('stopped'), reject(new Error('cancelled'))), 500);
+            });
+          });
+        const reset = s.workspaces.reset.bind(s.workspaces);
+        s.workspaces.reset = (ws) => (log.push('reset'), reset(ws));
+      },
+    );
+    await r.engine.start(session());
+    expect(log).toEqual(['reset', 'verify', 'stopped', 'reset', 'verify', 'stopped']);
+    expect(r.store.eventsOf('limit.exceeded')[0]?.data).toMatchObject({ limit: 'verificationTimeoutSec' });
+    await r.runtime.dispose();
+  });
+
+  it('F77: a stop request reaches the running verification', async () => {
+    let cancelled = false;
+    let started: () => void = () => undefined;
+    const running = new Promise<void>((done) => (started = done));
+    const r = await slice({}, (s) => {
+      s.verification.verify = (_e, _p, _ws, signal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => ((cancelled = true), reject(new Error('cancelled'))));
+          started();
+        });
+    });
+    const done = r.engine.start(session());
+    await running;
+    const at = Date.now();
+    await r.engine.requestStop('SIGTERM');
+    await done;
+    expect(cancelled).toBe(true);
+    expect(Date.now() - at).toBeLessThan(10_000); // not the 30 s shutdown grace
+    expect(Object.values(r.store.states.get(RUN_ID)?.tasks ?? {})[0]?.state).toBe('interrupted');
+    await r.runtime.dispose();
+  }, 45_000);
+
+  it('publishes exactly the accepted revision, then removes the worktree; a failed PR keeps it', async () => {
+    for (const prOk of [true, false]) {
+      const log: unknown[] = [];
+      const r = await slice({}, (s) => {
+        s.workspaces.commit = async (_ws, _t, _m, revision) => (
+          log.push(['commit', revision]),
+          'c'.repeat(40)
+        );
+        s.workspaces.remove = async () => void log.push(['remove']);
+        if (!prOk)
+          s.prs.createForAcceptedTask = async () => ({
+            ok: false,
+            error: makeError('PR_CREATE_FAILED', 'GitHub is down', 'test', 'pr'),
+          });
+      });
+      await r.engine.start(session());
+      expect(log).toEqual(prOk ? [['commit', 'rev-0'], ['remove']] : [['commit', 'rev-0']]);
+      await r.runtime.dispose();
+    }
   });
 
   it('a worktree left over from a killed repair is reset before Tirion starts', async () => {

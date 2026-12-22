@@ -10,7 +10,7 @@ import type { RunProgress } from '../contracts/orchestration.js';
 import type { RunState, StateStore } from '../contracts/persistence.js';
 import { TASK_STATES } from '../contracts/tasks.js';
 import type { TaskState } from '../contracts/tasks.js';
-import { fail, makeError, ok } from '../core/errors.js';
+import { fail, ok } from '../core/errors.js';
 
 export const HEARTBEAT_INTERVAL_MS = 15_000;
 export const HEARTBEAT_STALE_MS = 60_000;
@@ -107,15 +107,7 @@ export class StatusProvider {
 
   async status(runId: RunId): Promise<Result<RunProgress>> {
     const s = await this.deps.store.load(runId);
-    if (!s.ok) {
-      return fail(
-        s.error.code === 'RUN_NOT_FOUND'
-          ? s.error
-          : makeError('RUN_NOT_FOUND', `no run with id ${runId}`, 'runtime/StatusProvider', 'status', {
-              runId,
-            }),
-      );
-    }
+    if (!s.ok) return fail(s.error); // a corrupt state is not a missing run (exit 5, not 4)
     const state = s.value;
     const hb = await this.deps.readHeartbeat(runId);
     const now = (this.deps.now ?? Date.now)();

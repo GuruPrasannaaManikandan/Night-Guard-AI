@@ -235,6 +235,9 @@ describe('F78 limits', () => {
       tirionTimeoutSec: HARD_CAPS.tirionTimeoutSec,
       maxHandoffs: 1,
     });
+    // C25: five commands, two scans and the second scan of F14 with a quality gate poll each
+    const verification = { commandTimeoutSec: 100, qualityGateTimeoutSec: 200 } as never;
+    expect(resolveLimits({ verification }).verificationTimeoutSec).toBe(5 * 100 + 3 * 900 + 2 * 200);
     expect(resolveLimits(undefined, { maxTasks: 3, maxDurationMinutes: 30 })).toMatchObject({
       maxTasksPerRun: 3,
       maxDurationMinutes: 30,

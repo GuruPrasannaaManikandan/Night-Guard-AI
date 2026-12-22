@@ -10,7 +10,7 @@ import type { Task } from '../../contracts/tasks.js';
 import type { PullRequestRef, VerificationResult } from '../../contracts/verification.js';
 import type { Workspace } from '../../contracts/workspace.js';
 import type { DiscoverInputs, PlannerOutput, ScoutOutput, VerifyInputs } from '../../agents/tools.js';
-import { lastOutput, withScope } from '../../agents/scope.js';
+import { lastOutput, toolsStopped, withScope } from '../../agents/scope.js';
 import type { ToolRecord } from '../../agents/scope.js';
 import type { PrService, RepairService, TirionAdapter, WorkspaceManager } from '../../orchestration/ports.js';
 import type { LifecycleHooks, OmegaRuntimeHandle } from '../../runtime/omega.js';
@@ -45,7 +45,7 @@ function missing(tool: string, agentId: AgentId, records: ToolRecord[], ctx: Sta
 /**
  * F40 / F78: an agent stage as an Omega durable run. `DurableRunController.submit` gives the run id before
  * the agent runs (reported through ctx.onOmegaRun), `dispatch` runs it in this process inside the
- * execution scope, with the shutdown signal and the per-run deadline (omega.maxRunDurationMs).
+ * execution scope, with the shutdown signal and a deadline (`maxRunDurationMs`, named `limit` in events).
  * Anything but `succeeded` is a stage failure. A deadline hit also emits `limit.exceeded`. A run parked
  * for human input is not retryable: nobody answers overnight (F72).
  */
@@ -55,11 +55,12 @@ async function runDurableAgent(
   prompt: string,
   ctx: StageContext,
   inputs: Record<string, unknown>,
-  opts: { maxRunDurationMs: number; activity?: AgentActivity | undefined },
+  opts: { maxRunDurationMs: number; limit?: string; activity?: AgentActivity | undefined },
 ): Promise<{ ok: true; records: ToolRecord[] } | { ok: false; error: NightGuardError }> {
   const started = Date.now();
+  const signal = boundedSignal(ctx.signal, opts.maxRunDurationMs);
   const { value: run, records } = await withScope(
-    { runId: ctx.runId, workItemId: ctx.workItemId, executionId: ctx.executionId, inputs },
+    { runId: ctx.runId, workItemId: ctx.workItemId, executionId: ctx.executionId, inputs, signal },
     async () => {
       const id = await runtime.submitDurable(agentId, prompt, {
         metadata: { runId: ctx.runId, workItemId: ctx.workItemId, executionId: ctx.executionId, agentId },
@@ -71,6 +72,7 @@ async function runDurableAgent(
       try {
         return await runtime.dispatchDurable(id);
       } finally {
+        await toolsStopped();
         await opts.activity?.ended(agentId, ctx.workItemId);
       }
     },
@@ -87,7 +89,11 @@ async function runDurableAgent(
       agentId,
       executionId: ctx.executionId,
       status: 'failed',
-      data: { limit: 'omegaMaxRunDurationMs', value: opts.maxRunDurationMs, elapsedMs: elapsed },
+      data: {
+        limit: opts.limit ?? 'omegaMaxRunDurationMs',
+        value: opts.maxRunDurationMs,
+        elapsedMs: elapsed,
+      },
     });
   }
   const parked = run.status === 'waiting_for_input' || run.status === 'paused';
@@ -301,9 +307,10 @@ export class RepairStage implements StageExecutor<RepairInput, RepairOutput> {
 export class VerifyStage implements StageExecutor<VerifyInputs, VerificationResult> {
   readonly stage = 'verify' as const;
   readonly agentId = 'verifier' as const;
+  /** `maxRunDurationMs` covers the whole pipeline, which the agent runs as one tool call. */
   constructor(
     private readonly runtime: OmegaRuntimeHandle,
-    private readonly opts: { maxRunDurationMs: number; activity?: AgentActivity },
+    private readonly opts: { maxRunDurationMs: number; limit?: string; activity?: AgentActivity },
   ) {}
 
   async run(input: VerifyInputs, ctx: StageContext): Promise<Result<VerificationResult>> {
@@ -353,17 +360,30 @@ export interface PublishInput {
   verification: VerificationResult;
   commitMessage: string;
 }
-export class PublishStage implements StageExecutor<PublishInput, PullRequestRef> {
+/** Result null: committed to the local repair branch only (`github.createPullRequests: false`). */
+export class PublishStage implements StageExecutor<PublishInput, PullRequestRef | null> {
   readonly stage = 'publish' as const;
   readonly agentId = null;
-  constructor(private readonly deps: { workspaces: WorkspaceManager; prs: PrService }) {}
+  constructor(
+    private readonly deps: { workspaces: WorkspaceManager; prs: PrService },
+    private readonly opts: { createPullRequests?: boolean } = {},
+  ) {}
 
-  async run(input: PublishInput, ctx: StageContext): Promise<Result<PullRequestRef>> {
+  async run(input: PublishInput, ctx: StageContext): Promise<Result<PullRequestRef | null>> {
     try {
-      await this.deps.workspaces.commit(input.workspace, input.task, input.commitMessage);
-      const pushed = await this.deps.workspaces.push(input.workspace);
+      const { workspaces, prs } = this.deps;
+      await workspaces.commit(input.workspace, input.task, input.commitMessage, input.verification.revision);
+      if (this.opts.createPullRequests === false) {
+        await workspaces.remove(input.workspace).catch(() => undefined);
+        return ok(null);
+      }
+      const pushed = await workspaces.push(input.workspace);
       if (!pushed.ok) return fail(pushed.error);
-      return await this.deps.prs.createForAcceptedTask(input.task, input.verification);
+      const pr = await prs.createForAcceptedTask(input.task, input.verification);
+      // The branch is pushed and has its pull request: the worktree is no longer needed. Without one it
+      // stays, because `resume` publishes from it.
+      if (pr.ok) await workspaces.remove(input.workspace).catch(() => undefined);
+      return pr;
     } catch (err) {
       return fail(
         toNightGuardError(err, 'PR_CREATE_FAILED', C, 'publish', {

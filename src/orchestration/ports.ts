@@ -9,48 +9,36 @@
  *                                          Prioritiser, RepairPlanner)
  *   Agneay  — doc 04 §2, §5              (RepositoryAdapter, RepositoryScanner, BranchDetector, Redactor)
  */
-import type { NightGuardError, Result, RunId, TaskId } from '../contracts/common.js';
+import type { Result, RunId } from '../contracts/common.js';
 import type { RepairPlan } from '../contracts/maintenance.js';
-import type { RecoveryRecord } from '../contracts/persistence.js';
 import type { RepairExecution } from '../contracts/repair.js';
 import type { BranchInfo, RepositoryContext, ScanResult } from '../contracts/repository.js';
-import type { Task, TaskState } from '../contracts/tasks.js';
+import type { Task } from '../contracts/tasks.js';
 import type { PullRequestRef, VerificationEvidence, VerificationResult } from '../contracts/verification.js';
 import type { Workspace } from '../contracts/workspace.js';
 import type { MorningReport } from '../contracts/report.js';
 
-// ---- Deeraj (doc 03) ----
-export interface RetryDecision {
-  retry: boolean;
-  delayMs: number;
-  reason: string;
-  nextState: 'retry_pending' | 'failed' | 'awaiting_human_review';
-}
-export interface RetryPolicy {
-  decide(error: NightGuardError, attempt: number, maxAttempts: number): RetryDecision;
-}
-export interface DedupDecision {
-  taskId: TaskId;
-  action: 'created' | 'linked_existing' | 'skipped_completed';
-  existingState?: TaskState;
-}
-export interface TaskRegistry {
-  upsert(runId: RunId, candidate: Task): Promise<DedupDecision>;
-}
-export interface RecoveryService {
-  plan(runId: RunId): Promise<Result<RecoveryRecord>>;
-  apply(record: RecoveryRecord): Promise<void>;
-}
+// ---- Deeraj (doc 03) ---- implemented: re-exported from the owner's modules.
+export type { RetryDecision, RetryPolicy } from '../recovery/RetryPolicy.js';
+export type { DedupDecision, TaskRegistry } from '../persistence/TaskRegistry.js';
+export type { RecoveryService } from '../recovery/RecoveryService.js';
 export interface WorkspaceManager {
   create(task: Task, baseSha: string): Promise<Result<Workspace>>;
   reset(ws: Workspace): Promise<void>;
   verifyIsolation(ws: Workspace, before: BranchInfo): Promise<VerificationEvidence['isolation']>;
-  commit(ws: Workspace, task: Task, msg: string): Promise<string>;
+  /** Refuses (ISOLATION_FAILED) when the worktree is no longer at `acceptedRevision`. */
+  commit(ws: Workspace, task: Task, msg: string, acceptedRevision?: string): Promise<string>;
   push(ws: Workspace): Promise<Result<void>>;
   remove(ws: Workspace): Promise<void>;
 }
 export interface VerificationPipeline {
-  verify(execution: RepairExecution, plan: RepairPlan, ws: Workspace): Promise<VerificationResult>;
+  /** Rejects when `signal` aborts, after ending the command that was running. */
+  verify(
+    execution: RepairExecution,
+    plan: RepairPlan,
+    ws: Workspace,
+    signal?: AbortSignal,
+  ): Promise<VerificationResult>;
 }
 export interface PrService {
   createForAcceptedTask(task: Task, result: VerificationResult): Promise<Result<PullRequestRef>>;
@@ -61,11 +49,8 @@ export type { RepairPrompt, TirionAdapter, TirionInvocation } from '../integrati
 export type { RepairService } from '../repair/types.js';
 export type { IssueService, Prioritiser, RepairPlanner, RiskAssessor } from '../maintenance/types.js';
 
-// ---- Agneay (doc 04) ----
-export interface RepositoryAdapter {
-  connect(path: string): Promise<Result<RepositoryContext>>;
-  getContext(): RepositoryContext;
-}
+// ---- Agneay (doc 04): declared by the owning modules ----
+export type { RepositoryAdapter } from '../repository/RepositoryAdapter.js';
 export interface RepositoryScanner {
   scan(ctx: RepositoryContext, opts: { exclude: string[]; maxFiles?: number }): Promise<ScanResult>;
 }
@@ -75,12 +60,6 @@ export interface BranchDetector {
 export interface Redactor {
   redact(text: string): string;
 }
-
-/**
- * ASSUMPTION (flagged for Agneay): doc 04 §6 names `ReportBuilder.build(runId)` → MorningReport and three
- * renderers but gives no signature. Orchestration needs only these two calls; Agneay's module should
- * satisfy (or replace) this transcription.
- */
 export interface ReportBuilder {
   build(runId: RunId): Promise<Result<MorningReport>>;
 }

@@ -10,7 +10,6 @@ import type { AgentDescriptor } from '../contracts/orchestration.js';
 import { AGENT_DESCRIPTORS, LLM_AGENT_DEFINITIONS } from '../agents/definitions.js';
 import { withScope } from '../agents/scope.js';
 import { fail, makeError, ok, toNightGuardError } from '../core/errors.js';
-import { buildOmega } from '../runtime/omega.js';
 import type { AgentToolset, OmegaProvider, OmegaRuntimeHandle } from '../runtime/omega.js';
 import type { AgentStatusTracker } from './AgentStatusTracker.js';
 
@@ -59,7 +58,7 @@ async function probe(handle: OmegaRuntimeHandle, runId: RunId, timeoutMs: number
 export class OmegaRuntimeFactory {
   /** Builds and probes without registering agents or emitting events (used by `nightguard doctor`). */
   static async probe(cfg: OrchestrationConfig, toolset: AgentToolset, runId: RunId): Promise<Result<string>> {
-    const built = OmegaRuntimeFactory.build(cfg, toolset, runId);
+    const built = await OmegaRuntimeFactory.build(cfg, toolset, runId);
     if (!built.ok) return built;
     try {
       return await probe(built.value, runId, cfg.probeTimeoutMs ?? 30_000);
@@ -68,15 +67,17 @@ export class OmegaRuntimeFactory {
     }
   }
 
-  private static build(
+  /** Omega takes seconds to load, so it is loaded only when a run or `doctor` needs it. */
+  private static async build(
     cfg: OrchestrationConfig,
     toolset: AgentToolset,
     runId: RunId,
-  ): Result<OmegaRuntimeHandle> {
+  ): Promise<Result<OmegaRuntimeHandle>> {
     if (!cfg.model?.trim() && !cfg.providers?.length) {
       return fail(initError('no Omega model configured (set OMEGA_MODEL or omega.model)', undefined, runId));
     }
     try {
+      const { buildOmega } = await import('../runtime/omega.js');
       return ok(
         buildOmega(
           {
@@ -103,7 +104,7 @@ export class OmegaRuntimeFactory {
   ): Promise<Result<InitialisedRuntime>> {
     const ids = AGENT_DESCRIPTORS.map((d) => d.agentId);
     await this.deps.tracker.register(ids);
-    const built = OmegaRuntimeFactory.build(cfg, toolset, runId);
+    const built = await OmegaRuntimeFactory.build(cfg, toolset, runId);
     const probed = built.ok ? await probe(built.value, runId, cfg.probeTimeoutMs ?? 30_000) : built;
     if (!probed.ok) {
       const error = { ...probed.error, code: 'OMEGA_INIT_FAILED' as const, runId };

@@ -56,6 +56,9 @@ export const CeTaskSchema = z.looseObject({
     analysisId: z.string().optional(),
   }),
 });
+export const BranchListSchema = z.looseObject({
+  branches: z.array(z.looseObject({ name: z.string(), type: z.string().optional() })),
+});
 export const ProjectStatusSchema = z.looseObject({
   projectStatus: z.looseObject({
     status: z.string(),
