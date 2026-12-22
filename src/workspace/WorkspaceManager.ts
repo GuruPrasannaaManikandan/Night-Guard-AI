@@ -151,7 +151,10 @@ export class WorkspaceManager {
 
   /** Reconciliation before every Tirion re-run (Tirion is not idempotent). */
   async reset(ws: Workspace): Promise<void> {
-    await this.g(['reset', '--hard', ws.baseSha], ws.path);
+    // `npm install` makes the `bin` files of local packages executable. With fileMode off, git keeps that
+    // change, and the next repair is blamed for it (CHANGE_OUT_OF_SCOPE). Windows has no such mode.
+    const modes = process.platform === 'win32' ? [] : ['-c', 'core.fileMode=true'];
+    await this.g([...modes, 'reset', '--hard', ws.baseSha], ws.path);
     await this.g(['clean', '-fdx'], ws.path);
     for (const line of (await this.g(['status', '--porcelain', '--ignored', '-z'], ws.path)).split('\0'))
       if (line) await this.erase(path.join(ws.path, line.slice(3)));

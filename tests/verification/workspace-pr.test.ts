@@ -80,6 +80,20 @@ describe('WorkspaceManager (F61)', () => {
     expect((await m.snapshot()).defaultSha).toBe(sha);
   }, 60_000);
 
+  it.skipIf(process.platform === 'win32')(
+    'reset undoes a changed file mode (npm sets one on `bin`)',
+    async () => {
+      const { dir, sha } = repo();
+      const m = wm(dir);
+      const r = await m.create(task('mode', { state: 'running' }), sha);
+      if (!r.ok) throw new Error(r.error.message);
+      const file = path.join(r.value.path, 'a.ts');
+      await fs.chmod(file, 0o755);
+      await m.reset(r.value);
+      expect((await fs.stat(file)).mode & 0o111).toBe(0);
+    },
+  );
+
   it('push twice pushes once (ledger), never forces, and refuses a non-repair branch (F71)', async () => {
     const { dir, sha } = repo();
     const origin = tmpDir('ng-origin-');
