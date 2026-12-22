@@ -73,9 +73,19 @@ export interface AgentRunResult {
 
 export interface DurableRunResult {
   durableRunId: string;
-  status: string; // DurableRunStatus
+  /** queued | running | paused | waiting_for_input | succeeded | failed | cancelled (Omega DurableRunStatus) */
+  status: string;
   content?: string;
   error?: string;
+  /** Omega runtime run id of the dispatch (RunOutput.id), when it ran. */
+  runtimeRunId?: string;
+}
+
+export interface DurableSubmitOptions {
+  metadata: Record<string, string>;
+  signal?: AbortSignal;
+  /** Per-dispatch deadline (F78: omega.maxRunDurationMs); default: the controller's maxRunDurationMs. */
+  maxDurationMs?: number;
 }
 
 export interface SubagentLaunch {
@@ -107,11 +117,10 @@ export interface OmegaRuntimeHandle {
     input: string,
     opts?: { maxHandoffs?: number; signal?: AbortSignal; hooks?: LifecycleHooks },
   ): Promise<AgentRunResult>;
-  runDurable(
-    agentId: LlmAgentId,
-    input: string,
-    opts: { metadata: Record<string, string> },
-  ): Promise<DurableRunResult>;
+  /** F40: DurableRunController.submit — the durable run id exists before the agent runs. */
+  submitDurable(agentId: LlmAgentId, input: string, opts: DurableSubmitOptions): Promise<string>;
+  /** Runs a submitted durable run in this process and returns its final record. */
+  dispatchDurable(durableRunId: string): Promise<DurableRunResult>;
   startSubagent(launch: SubagentLaunch): Promise<string>;
   waitSubagent(sessionId: string): Promise<SubagentOutcome>;
   cancelSubagent(sessionId: string, reason: string): Promise<void>;
@@ -136,8 +145,11 @@ export function buildOmega(
   definitions: readonly LlmAgentDefinition[],
   toolset: AgentToolset,
 ): OmegaRuntimeHandle {
-  const providers = cfg.providers ?? [createProviderFromModel(cfg.model)];
-  const modelId = cfg.providers ? (cfg.providers[0] as ModelProvider).id : cfg.model;
+  // An empty `providers` array means "no override" (it used to read `.id` of undefined).
+  const custom = cfg.providers?.length ? cfg.providers : undefined;
+  if (!custom && !cfg.model?.trim()) throw new Error('no Omega model configured and no providers given');
+  const providers = custom ?? [createProviderFromModel(cfg.model)];
+  const modelId = custom ? (custom[0] as ModelProvider).id : cfg.model;
   const agents = new Map<LlmAgentId, OmegaAgent>();
   for (const d of definitions) {
     agents.set(
@@ -188,11 +200,18 @@ export function buildOmega(
         toolCalls,
       };
     },
-    async runDurable(agentId, input, opts) {
+    async submitDurable(agentId, input, opts) {
       const a = agents.get(agentId);
       if (!a) throw new Error(`agent ${agentId} is not registered with Omega`);
-      const submitted = await durable.submit(a.spec, { input }, { metadata: opts.metadata });
-      const done = await durable.dispatch(submitted.id);
+      const submitted = await durable.submit(
+        a.spec,
+        { input, ...(opts.signal ? { signal: opts.signal } : {}) },
+        { metadata: opts.metadata, ...(opts.maxDurationMs ? { maxDurationMs: opts.maxDurationMs } : {}) },
+      );
+      return submitted.id;
+    },
+    async dispatchDurable(durableRunId) {
+      const done = await durable.dispatch(durableRunId);
       const content = done.output?.content;
       return {
         durableRunId: done.id,
@@ -201,6 +220,7 @@ export function buildOmega(
           ? { content: typeof content === 'string' ? content : JSON.stringify(content) }
           : {}),
         ...(done.error ? { error: done.error } : {}),
+        ...(done.runtimeRunId ? { runtimeRunId: done.runtimeRunId } : {}),
       };
     },
     async startSubagent(l) {

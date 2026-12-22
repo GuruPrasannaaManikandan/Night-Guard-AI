@@ -9,7 +9,7 @@
 import type { Result, TaskId } from '../../contracts/common.js';
 import type { RepairPlan } from '../../contracts/maintenance.js';
 import type { Task, TaskDependency, TaskState } from '../../contracts/tasks.js';
-import { fail, makeError, ok } from '../errors.js';
+import { NightGuardFailure, fail, makeError, ok } from '../errors.js';
 import { isTerminal } from './TaskStateMachine.js';
 
 type Node = Pick<Task, 'taskId' | 'dependsOn'>;
@@ -57,6 +57,26 @@ export class TaskGraph {
     return this.dependenciesOf(taskId)
       .filter((d) => !satisfied(d, states[d.taskId]))
       .map((d) => d.taskId);
+  }
+
+  /**
+   * F43 guarded assertion: throws ILLEGAL_STATE when `taskId` is not queued or has an unsatisfied
+   * prerequisite. The engine calls it right before starting a task, so a scheduling bug fails loudly
+   * instead of running a repair on top of an unfinished one.
+   */
+  assertReady(taskId: TaskId, states: Readonly<Record<TaskId, TaskState>>): void {
+    const blocked = this.blockedBy(taskId, states);
+    if (states[taskId] !== 'queued' || blocked.length > 0) {
+      throw new NightGuardFailure(
+        makeError(
+          'ILLEGAL_STATE',
+          `task ${taskId} cannot start: state ${String(states[taskId])}, unmet dependencies [${blocked.join(', ')}]`,
+          'core/TaskGraph',
+          'assertReady',
+          { taskId, details: { blockedBy: blocked, state: states[taskId] ?? null } },
+        ),
+      );
+    }
   }
 
   /** Queued tasks whose every prerequisite is satisfied, in insertion order. */

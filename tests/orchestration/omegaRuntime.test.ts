@@ -86,6 +86,38 @@ describe('F39 Agent Initialisation (real Omega runtime)', () => {
     if (!r.ok) expect(r.error.code).toBe('OMEGA_INIT_FAILED');
   });
 
+  it('Gemini #5: an empty providers array is "no override", never a crash', async () => {
+    const { bus, services, tracker } = await setup();
+    // no model and no providers ⇒ a clear OMEGA_INIT_FAILED, not "Cannot read properties of undefined"
+    const r = await new OmegaRuntimeFactory({ bus, tracker }).create(
+      RUN_ID,
+      { model: '', storeDir: storeDir(), maxRunDurationMs: 1000, providers: [] },
+      buildToolset(services),
+    );
+    expect(!r.ok && r.error.code).toBe('OMEGA_INIT_FAILED');
+    expect(!r.ok && r.error.message).not.toMatch(/undefined/);
+    expect(() =>
+      buildOmega(
+        { model: '', storeDir: storeDir(), maxRunDurationMs: 1000, providers: [] },
+        LLM_AGENT_DEFINITIONS,
+        buildToolset(services),
+      ),
+    ).toThrow('no Omega model configured');
+    // a model with providers: [] uses the model's own provider (same path as no providers at all)
+    const viaModel = await OmegaRuntimeFactory.probe(
+      {
+        model: 'nosuchvendor:model',
+        storeDir: storeDir(),
+        maxRunDurationMs: 1000,
+        probeTimeoutMs: 5000,
+        providers: [],
+      },
+      buildToolset(services),
+      RUN_ID,
+    );
+    expect(!viaModel.ok && viaModel.error.message).not.toMatch(/Cannot read properties/);
+  });
+
   it('an unknown real provider spec is rejected at init (no fake success)', async () => {
     const { services } = await setup();
     const r = await OmegaRuntimeFactory.probe(
@@ -215,6 +247,180 @@ describe('Verifier through Omega: decision is computed in code', () => {
     expect(ra.ok && ra.value.decision).toBe('accepted');
     void store;
     await runtime.dispose();
+  });
+
+  it('reports the real Omega run id through ctx.onOmegaRun (F40 omegaRunId)', async () => {
+    const { bus, services, cfg } = await setup();
+    const runtime = buildOmega(cfg, LLM_AGENT_DEFINITIONS, buildToolset(services));
+    const p = services.planner.plan({
+      runId: RUN_ID,
+      repositoryId: REPO_ID,
+      baseSha: BASE_SHA,
+      discoveryTaskId: discoveryTaskIdOf(RUN_ID, 1),
+      issue: issue('A'),
+      risk: services.risk.assess(issue('A'), {} as never),
+      prioritised: { issueId: 'sonar:A', score: 1, rank: 1, rationale: '', queue: 'executable' },
+      scan: {} as never,
+      maxAttempts: 2,
+    });
+    if (!p.ok) throw new Error('plan failed');
+    const id = p.value.task.taskId;
+    const ids: string[] = [];
+    const ctx = {
+      ...ctxFor(id, executionIdOf(id, 1, 'verify'), bus),
+      onOmegaRun: (x: string) => void ids.push(x),
+    };
+    const r = await new VerifyStage(runtime, { maxRunDurationMs: 30_000 }).run(
+      {
+        execution: {
+          executionId: executionIdOf(id, 1, 'repair'),
+          taskId: id,
+          runId: RUN_ID,
+          attempt: 1,
+          promptId: 'p',
+          status: 'succeeded',
+          startedAt: new Date().toISOString(),
+        },
+        plan: p.value.plan,
+        workspace: { path: '/w', branch: 'b', baseSha: BASE_SHA, createdAt: new Date().toISOString() },
+      },
+      ctx,
+    );
+    expect(r.ok).toBe(true);
+    expect(ids).toHaveLength(1);
+    expect(typeof ids[0]).toBe('string');
+    expect((ids[0] ?? '').length).toBeGreaterThan(0);
+    await runtime.dispose();
+  });
+
+  async function verifyInputs(services: ReturnType<typeof fakeServices>) {
+    const p = services.planner.plan({
+      runId: RUN_ID,
+      repositoryId: REPO_ID,
+      baseSha: BASE_SHA,
+      discoveryTaskId: discoveryTaskIdOf(RUN_ID, 1),
+      issue: issue('A'),
+      risk: services.risk.assess(issue('A'), {} as never),
+      prioritised: { issueId: 'sonar:A', score: 1, rank: 1, rationale: '', queue: 'executable' },
+      scan: {} as never,
+      maxAttempts: 2,
+    });
+    if (!p.ok) throw new Error('plan failed');
+    const id = p.value.task.taskId;
+    return {
+      id,
+      input: {
+        execution: {
+          executionId: executionIdOf(id, 1, 'repair'),
+          taskId: id,
+          runId: RUN_ID,
+          attempt: 1,
+          promptId: 'p',
+          status: 'succeeded' as const,
+          startedAt: new Date().toISOString(),
+        },
+        plan: p.value.plan,
+        workspace: { path: '/w', branch: 'b', baseSha: BASE_SHA, createdAt: new Date().toISOString() },
+      },
+    };
+  }
+
+  it('F40: the verifier runs as an Omega durable run; its id is known before the agent runs', async () => {
+    const { bus, services, cfg, model } = await setup();
+    const runtime = buildOmega(cfg, LLM_AGENT_DEFINITIONS, buildToolset(services));
+    const { id, input } = await verifyInputs(services);
+    let callsAtId = -1;
+    const ctx = {
+      ...ctxFor(id, executionIdOf(id, 1, 'verify'), bus),
+      onOmegaRun: () => void (callsAtId = model.calls),
+    };
+    const r = await new VerifyStage(runtime, { maxRunDurationMs: 30_000 }).run(input, ctx);
+    expect(r.ok).toBe(true);
+    expect(callsAtId).toBe(0); // reported at submit, before any model turn
+    expect(model.calls).toBeGreaterThan(0);
+    await runtime.dispose();
+  });
+
+  it('F78: a verifier exceeding omega.maxRunDurationMs fails with limit.exceeded (real Omega deadline)', async () => {
+    const { bus, services, cfg, store } = await setup(nightguardModel({ delayMs: { verifier: 3_000 } }));
+    const runtime = buildOmega(cfg, LLM_AGENT_DEFINITIONS, buildToolset(services));
+    const { id, input } = await verifyInputs(services);
+    const t0 = Date.now();
+    const r = await new VerifyStage(runtime, { maxRunDurationMs: 300 }).run(
+      input,
+      ctxFor(id, executionIdOf(id, 1, 'verify'), bus),
+    );
+    expect(Date.now() - t0).toBeLessThan(2_500);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error.code).toBe('AGENT_RUN_FAILED');
+      expect(r.error.details).toMatchObject({ timedOut: true });
+    }
+    expect(store.eventsOf('limit.exceeded')[0]?.data).toMatchObject({
+      limit: 'omegaMaxRunDurationMs',
+      value: 300,
+    });
+    await runtime.dispose();
+  });
+
+  it('F77/F78: aborting the stage signal cancels the durable run; it is not reported as a timeout', async () => {
+    const { bus, services, cfg, store } = await setup(nightguardModel({ delayMs: { verifier: 3_000 } }));
+    const runtime = buildOmega(cfg, LLM_AGENT_DEFINITIONS, buildToolset(services));
+    const { id, input } = await verifyInputs(services);
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error('shutdown')), 150);
+    const t0 = Date.now();
+    const r = await new VerifyStage(runtime, { maxRunDurationMs: 30_000 }).run(input, {
+      ...ctxFor(id, executionIdOf(id, 1, 'verify'), bus),
+      signal: ac.signal,
+    });
+    expect(Date.now() - t0).toBeLessThan(2_500);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.details).toMatchObject({ timedOut: false });
+    expect(store.eventsOf('limit.exceeded')).toHaveLength(0);
+    await runtime.dispose();
+  });
+
+  it('F41: a model failure inside the verifier run fails the stage with AGENT_RUN_FAILED', async () => {
+    const { bus, services, cfg } = await setup(nightguardModel({ failAgents: ['verifier'] }));
+    const runtime = buildOmega(cfg, LLM_AGENT_DEFINITIONS, buildToolset(services));
+    const { id, input } = await verifyInputs(services);
+    const r = await new VerifyStage(runtime, { maxRunDurationMs: 30_000 }).run(
+      input,
+      ctxFor(id, executionIdOf(id, 1, 'verify'), bus),
+    );
+    expect(!r.ok && r.error.code).toBe('AGENT_RUN_FAILED');
+    expect(!r.ok && r.error.message).toMatch(/failed/);
+    await runtime.dispose();
+  });
+
+  it('F72: a durable run parked for human input is a non-retryable failure (stub runtime)', async () => {
+    const { bus } = await setup();
+    const stub = {
+      submitDurable: async () => 'durable-1',
+      dispatchDurable: async () => ({ durableRunId: 'durable-1', status: 'waiting_for_input' }),
+    } as unknown as ConstructorParameters<typeof VerifyStage>[0];
+    const r = await new VerifyStage(stub, { maxRunDurationMs: 30_000 }).run(
+      {
+        execution: {
+          executionId: 'x',
+          taskId: 't-0000000000000001',
+          runId: RUN_ID,
+          attempt: 1,
+          promptId: 'p',
+          status: 'succeeded',
+          startedAt: '',
+        },
+        plan: {} as never,
+        workspace: {} as never,
+      },
+      ctxFor('t-0000000000000001', 'x-t-0000000000000001-1-verify', bus),
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error.retryable).toBe(false);
+      expect(r.error.message).toMatch(/asked for input/);
+    }
   });
 
   it('tool calls outside an execution scope never crash and record nothing', async () => {

@@ -18,14 +18,45 @@ import { TaskDispatcher } from '../../src/orchestration/TaskDispatcher.js';
 import { WorkflowEngine } from '../../src/orchestration/WorkflowEngine.js';
 import type { EngineStages } from '../../src/orchestration/WorkflowEngine.js';
 import { DEFAULT_LIMITS } from '../../src/runtime/limits.js';
+import { discoveryTaskIdOf, executionIdOf } from '../../src/contracts/ids.js';
+import type { RecoveryRecord } from '../../src/contracts/persistence.js';
 import { RUN_ID, harness, session } from '../fakes/fixtures.js';
 import { BASE_SHA, REPO_ID, fakeServices, issue, memoryRegistry, retryPolicy } from '../fakes/services.js';
 import type { MemoryStateStore } from '../fakes/MemoryStateStore.js';
+
+/**
+ * Most intervals in progress at one instant (sweep line). Not "how many intervals intersect a given
+ * one": with limit 2, E [0,10], F [5,20], G [15,25] all intersect F, yet at most 2 ever run together.
+ * That wrong metric made the F43 test fail intermittently under load.
+ */
+export function maxSimultaneous(spans: readonly { start: number; end: number }[]): number {
+  const points = spans.flatMap((t) => [
+    { at: t.start, d: 1 },
+    { at: t.end, d: -1 },
+  ]);
+  points.sort((a, b) => a.at - b.at || a.d - b.d); // an end at the same instant frees the slot first
+  let now = 0;
+  let peak = 0;
+  for (const p of points) peak = Math.max(peak, (now += p.d));
+  return peak;
+}
 
 interface Spec {
   issues: { key: string; file?: string }[][]; // per discovery cycle
   repairMs?: number;
   repairFails?: Record<string, number>; // key → number of failing attempts (retryable)
+  repairThrows?: Record<string, number>; // key → number of attempts on which the repair stage THROWS
+  verifyThrows?: Record<string, number>; // key → number of attempts on which the verify stage THROWS
+  unavailable?: ('verifier' | 'repair')[]; // agents marked failed before the run starts
+  discoverMs?: number;
+  verifyMs?: number;
+  repairIgnoresAbortMs?: number;
+  /** Faults in the real HandoffManager for repair → verifier of one task, on its first `times` attempts. */
+  handoffFault?: { key: string; kind: 'reject' | 'persist'; times: number }; // the repair stage keeps running this long, ignoring the abort signal
+  discoverThrows?: boolean;
+  reportThrows?: boolean; // discovery duration (fails when aborted, like the real DiscoverStage)
+  /** RecoveryService.apply stand-in (Deeraj's service is a test fake here): mutates state via the SM. */
+  recoveryApply?: (x: { store: MemoryStateStore; sm: TaskStateMachine }) => Promise<void>;
   verdicts?: Record<string, ('accepted' | 'rejected')[]>;
   limits?: Partial<ExecutionLimits>;
   dependsOn?: Record<string, string>; // key → prerequisite key (requiredState accepted)
@@ -38,6 +69,9 @@ async function run(spec: Spec) {
   await tracker.register(['scout', 'planner', 'repair', 'verifier', 'reporter']);
   for (const a of ['scout', 'planner', 'repair', 'verifier', 'reporter'] as const)
     await tracker.set(a, 'idle');
+  for (const a of spec.unavailable ?? []) {
+    await tracker.set(a, 'failed', { error: makeError('OMEGA_INIT_FAILED', `${a} down`, 'test', 'init') });
+  }
   let engine: WorkflowEngine | null = null;
   const sm = new TaskStateMachine({
     store: h.store,
@@ -45,6 +79,17 @@ async function run(spec: Spec) {
     onCheckpointFailure: (e) => engine?.onCheckpointFailure(e),
   });
   const timeline: { key: string; start: number; end: number; attempt: number }[] = [];
+  // Clock-free concurrency evidence: tasks inside an agent stage right now (repair or verify), and the peak.
+  const inFlight = {
+    now: 0,
+    peak: 0,
+    enter(): void {
+      this.peak = Math.max(this.peak, ++this.now);
+    },
+    exit(): void {
+      this.now--;
+    },
+  };
   const keyOf = (t: Task) => t.issueId.replace('sonar:', '');
   let cycle = 0;
   const taskIds: Record<string, string> = {};
@@ -53,7 +98,11 @@ async function run(spec: Spec) {
 
   const stages: EngineStages = {
     discover: {
-      async run(input): Promise<Result<DiscoverOutput>> {
+      async run(input, ctx): Promise<Result<DiscoverOutput>> {
+        if (spec.discoverMs) await new Promise((res) => setTimeout(res, spec.discoverMs));
+        if (spec.discoverThrows) throw new Error('scout crashed');
+        if (ctx.signal.aborted)
+          return { ok: false, error: makeError('AGENT_RUN_FAILED', 'aborted', 't', 'd') };
         const list = spec.issues[cycle++] ?? [];
         const plans = list.map(({ key, file }) => {
           const i = issue(key, file);
@@ -140,11 +189,17 @@ async function run(spec: Spec) {
     repair: {
       async run({ task }, ctx): Promise<Result<RepairOutput>> {
         const key = keyOf(task);
-        const start = Date.now();
-        await new Promise((r) => setTimeout(r, spec.repairMs ?? 20));
+        const start = performance.now(); // monotonic: a wall-clock step cannot fake an overlap
+        inFlight.enter();
+        try {
+          await new Promise((r) => setTimeout(r, spec.repairIgnoresAbortMs ?? spec.repairMs ?? 20));
+        } finally {
+          inFlight.exit();
+        }
         const n = (repairAttempts.get(key) ?? 0) + 1;
         repairAttempts.set(key, n);
-        timeline.push({ key, start, end: Date.now(), attempt: task.attempt });
+        timeline.push({ key, start, end: performance.now(), attempt: task.attempt });
+        if (n <= (spec.repairThrows?.[key] ?? 0)) throw new Error(`repair stage crashed for ${key}`);
         if (ctx.signal.aborted)
           return { ok: false, error: makeError('TIRION_INTERRUPTED', 'aborted', 't', 'r') };
         if (n <= (spec.repairFails?.[key] ?? 0))
@@ -175,6 +230,11 @@ async function run(spec: Spec) {
         const key = Object.entries(taskIds).find(([, id]) => id === execution.taskId)?.[0] as string;
         const n = verifyCalls.get(key) ?? 0;
         verifyCalls.set(key, n + 1);
+        inFlight.enter();
+        await new Promise((r) => setTimeout(r, spec.verifyMs ?? 0));
+        inFlight.exit();
+        if (n < (spec.verifyThrows?.[key] ?? 0)) throw new Error(`verify stage crashed for ${key}`);
+        ctx.onOmegaRun?.(`omega-run-${key}-${n + 1}`);
         const decision = spec.verdicts?.[key]?.[n] ?? 'accepted';
         return ok({
           taskId: execution.taskId,
@@ -188,9 +248,44 @@ async function run(spec: Spec) {
       },
     },
     publish: { run: async ({ task }) => svc.prs.createForAcceptedTask(task, {} as never) },
-    report: { run: async () => ok({ paths: ['report.md'] }) },
+    report: {
+      run: async () => {
+        if (spec.reportThrows) throw new Error('reporter crashed');
+        return ok({ paths: ['report.md'] });
+      },
+    },
   };
   const limits: ExecutionLimits = { ...DEFAULT_LIMITS, stopWhenIdle: true, ...spec.limits };
+  const dispatcher = new TaskDispatcher({ runId: RUN_ID, sm, tracker, bus: h.bus });
+  function faulty(m: HandoffManager): HandoffManager {
+    const f = spec.handoffFault;
+    if (!f) return m;
+    let hits = 0;
+    const isTarget = (msg: { taskId: string; from: string; to: string }) =>
+      msg.taskId === taskIds[f.key] && msg.from === 'repair' && msg.to === 'verifier' && hits < f.times;
+    const send = m.send.bind(m);
+    const handoff = m.handoff.bind(m);
+    m.send = (async (msg: Parameters<HandoffManager['send']>[0]) => {
+      if (f.kind === 'reject' && isTarget(msg)) {
+        hits++;
+        return send({ ...msg, correlationId: 'x-never-opened' }); // receiver rejects: unknown correlationId
+      }
+      return send(msg);
+    }) as HandoffManager['send'];
+    m.handoff = (async (out: Parameters<HandoffManager['handoff']>[0], via?: 'omega' | 'host') => {
+      if (f.kind === 'persist' && isTarget(out)) {
+        hits++;
+        h.store.failArtifact = true; // the stage-output write fails
+        try {
+          return await handoff(out, via);
+        } finally {
+          h.store.failArtifact = false;
+        }
+      }
+      return handoff(out, via);
+    }) as HandoffManager['handoff'];
+    return m;
+  }
   engine = new WorkflowEngine({
     runId: RUN_ID,
     limits,
@@ -198,16 +293,36 @@ async function run(spec: Spec) {
     bus: h.bus,
     sm,
     tracker,
-    dispatcher: new TaskDispatcher({ runId: RUN_ID, sm, tracker, bus: h.bus }),
-    handoffs: new HandoffManager({ runId: RUN_ID, bus: h.bus, store: h.store }),
+    dispatcher,
+    handoffs: faulty(new HandoffManager({ runId: RUN_ID, bus: h.bus, store: h.store })),
     failures: new AgentFailureHandler({ runId: RUN_ID, sm, retry: retryPolicy, bus: h.bus }),
     registry: memoryRegistry(h.store),
+    ...(spec.recoveryApply
+      ? {
+          recovery: {
+            plan: async () => ({ ok: false as const, error: makeError('RECOVERY_UNSAFE', 'n/a', 't', 'p') }),
+            apply: () => (spec.recoveryApply as NonNullable<Spec['recoveryApply']>)({ store: h.store, sm }),
+          },
+        }
+      : {}),
     stages,
     discoverInputs: { repositoryPath: '/r', exclude: [] },
     tickMs: 20,
     shutdownGraceMs: 2_000,
   });
-  return { ...h, engine, timeline, taskIds, svc, tasks: () => h.store.states.get(RUN_ID)?.tasks ?? {} };
+  return {
+    ...h,
+    engine,
+    timeline,
+    inFlight,
+    taskIds,
+    svc,
+    dispatcher,
+    tracker,
+    sm,
+    verifyCalls,
+    tasks: () => h.store.states.get(RUN_ID)?.tasks ?? {},
+  };
 }
 
 const stateOf = (store: MemoryStateStore, id: string | undefined) =>
@@ -222,11 +337,9 @@ describe('F43 Execution Coordination', () => {
     });
     const out = await r.engine.start(session());
     expect(out.state).toBe('completed');
-    for (const t of r.timeline) {
-      const overlapping = r.timeline.filter((o) => o.start < t.end && o.end > t.start).length;
-      expect(overlapping).toBeLessThanOrEqual(2);
-    }
+    expect(maxSimultaneous(r.timeline)).toBeLessThanOrEqual(2);
     expect(r.engine.peakConcurrency).toBe(2);
+    expect(r.inFlight.peak).toBeLessThanOrEqual(2);
     expect(Object.values(r.tasks()).every((t) => t.state === 'accepted')).toBe(true);
     expect(r.store.eventsOf('task.started')).toHaveLength(4);
     expect(r.store.eventsOf('task.finished')).toHaveLength(4);
@@ -358,6 +471,28 @@ describe('F72 / F78 loop and limits', () => {
     expect(stateOf(r.store, r.taskIds.B)?.state).toBe('accepted');
   });
 
+  it('rediscovering an issue whose task is still running links it once, not twice (regression)', async () => {
+    const r = await run({
+      issues: [[{ key: 'A' }], [{ key: 'A' }, { key: 'B' }]],
+      repairMs: 400, // A is still running when the second cycle starts
+      limits: {
+        stopWhenIdle: false,
+        rediscoverEveryMinutes: 1 / 600,
+        maxDurationMinutes: 1,
+        maxConcurrentTasks: 2,
+      },
+    });
+    const s = session();
+    s.startedAt = new Date(Date.now() - 60_000 + 1_200).toISOString();
+    await r.engine.start(s);
+    const cycles = Object.values(r.store.states.get(RUN_ID)?.discoveries ?? {});
+    const second = cycles[1];
+    expect(second?.createdTaskIds).toEqual([r.taskIds.B]);
+    expect(second?.linkedTaskIds).toEqual([r.taskIds.A]); // was [A, A] when A was still active
+    const linkedCounts = r.store.eventsOf('discovery.completed').map((e) => e.data.linked as number);
+    expect(linkedCounts[1]).toBe(1);
+  });
+
   it('requestStop interrupts active work, flushes, checkpoints shutdown and emits session.stopped', async () => {
     const r = await run({ issues: [[{ key: 'A' }]], repairMs: 300 });
     const done = r.engine.start(session());
@@ -397,5 +532,580 @@ describe('F72 / F78 loop and limits', () => {
     r.store.failCheckpoint = false;
     await done;
     expect(r.timeline).toHaveLength(2);
+  });
+});
+
+describe('F46 regression: a stage that THROWS never leaves its task stuck', () => {
+  const ACTIVE = ['assigned', 'running', 'verifying'];
+
+  it('repair throws on every attempt ⇒ retried up to the limit, then failed; others unaffected', async () => {
+    const r = await run({
+      issues: [[{ key: 'A' }, { key: 'B' }, { key: 'C' }]],
+      repairThrows: { A: 99 },
+      dependsOn: { B: 'A' },
+      limits: { maxAttempts: 2 },
+    });
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('completed');
+    expect(stateOf(r.store, r.taskIds.A)).toMatchObject({
+      state: 'failed',
+      attempt: 2,
+      stateReason: 'retries_exhausted',
+    });
+    expect(stateOf(r.store, r.taskIds.B)).toMatchObject({
+      state: 'skipped',
+      stateReason: 'DEPENDENCY_FAILED',
+    });
+    expect(stateOf(r.store, r.taskIds.C)).toMatchObject({ state: 'accepted', attempt: 1 });
+    const failures = r.store.eventsOf('agent.failed').filter((e) => e.taskId === r.taskIds.A);
+    expect(failures).toHaveLength(2);
+    expect(failures[0]?.error).toMatchObject({
+      code: 'AGENT_RUN_FAILED',
+      details: { thrown: true, stage: 'repair' },
+    });
+    expect(failures[0]?.error?.message).toContain('repair stage crashed for A');
+    expect(r.store.eventsOf('retry.exhausted').filter((e) => e.taskId === r.taskIds.A)).toHaveLength(1);
+    expect(Object.values(r.tasks()).some((t) => ACTIVE.includes(t.state))).toBe(false);
+  });
+
+  it('repair throws once ⇒ retried and then accepted on attempt 2', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], repairThrows: { A: 1 } });
+    await r.engine.start(session());
+    expect(stateOf(r.store, r.taskIds.A)).toMatchObject({ state: 'accepted', attempt: 2 });
+    const toStates = r.store
+      .eventsOf('task.state_changed')
+      .filter((e) => e.taskId === r.taskIds.A)
+      .map((e) => e.data.to);
+    expect(toStates.slice(0, 4)).toEqual(['assigned', 'running', 'retry_pending', 'queued']);
+  });
+
+  it('verify throws ⇒ verifying → retry_pending, then failed via retry_pending when exhausted', async () => {
+    const r = await run({
+      issues: [[{ key: 'A' }, { key: 'C' }]],
+      verifyThrows: { A: 99 },
+      limits: { maxAttempts: 2 },
+    });
+    await r.engine.start(session());
+    expect(stateOf(r.store, r.taskIds.A)).toMatchObject({
+      state: 'failed',
+      attempt: 2,
+      stateReason: 'retries_exhausted',
+    });
+    expect(stateOf(r.store, r.taskIds.C)).toMatchObject({ state: 'accepted', attempt: 1 });
+    const toStates = r.store
+      .eventsOf('task.state_changed')
+      .filter((e) => e.taskId === r.taskIds.A)
+      .map((e) => e.data.to);
+    expect(toStates.slice(-3)).toEqual(['verifying', 'retry_pending', 'failed']);
+    const failure = r.store.eventsOf('agent.failed').find((e) => e.taskId === r.taskIds.A);
+    expect(failure).toMatchObject({ agentId: 'verifier', error: { details: { stage: 'verify' } } });
+  });
+
+  it('an exception outside the stage executors (persistence error while running) is recovered too', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]] });
+    const original = r.store.appendHistory.bind(r.store);
+    let calls = 0;
+    r.store.appendHistory = async (rec) => {
+      if (++calls === 1) throw new Error('history write failed');
+      return original(rec);
+    };
+    await r.engine.start(session());
+    expect(stateOf(r.store, r.taskIds.A)).toMatchObject({ state: 'accepted', attempt: 2 });
+    const failure = r.store.eventsOf('agent.failed').find((e) => e.taskId === r.taskIds.A);
+    expect(failure?.error?.message).toContain('history write failed');
+  });
+
+  it('a stage that throws during shutdown ends interrupted, not failed', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], repairMs: 200, repairThrows: { A: 99 } });
+    const done = r.engine.start(session());
+    await new Promise((res) => setTimeout(res, 50));
+    await r.engine.requestStop('SIGTERM');
+    await done;
+    expect(stateOf(r.store, r.taskIds.A)?.state).toBe('interrupted');
+  });
+});
+
+describe('F40 verify stage goes through TaskDispatcher', () => {
+  it('success: repair and verifier assignments with task.assigned each; omegaRunId bound and persisted', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]] });
+    await r.engine.start(session());
+    const id = r.taskIds.A as string;
+    expect(stateOf(r.store, id)).toMatchObject({ state: 'accepted', attempt: 1 });
+    const assigned = r.store.eventsOf('task.assigned').filter((e) => e.taskId === id);
+    expect(assigned.map((e) => [e.agentId, e.data.stage])).toEqual([
+      ['repair', 'repair'],
+      ['verifier', 'verify'],
+    ]);
+    const [repairA, verifyA] = r.engine.assignmentsOf(id);
+    expect(repairA).toMatchObject({ agentId: 'repair', stage: 'repair' });
+    expect(repairA?.omegaRunId).toBeUndefined(); // Tirion runs as an Omega subagent session, not an agent run
+    expect(verifyA).toMatchObject({
+      agentId: 'verifier',
+      role: 'Verification',
+      stage: 'verify',
+      executionId: `x-${id}-1-verify`,
+      omegaRunId: 'omega-run-A-1',
+    });
+    // persisted with the verifier's stage output (stage-outputs/<executionId>.json)
+    expect(r.store.artifacts.get(`runs/${RUN_ID}/stage-outputs/x-${id}-1-verify.json`)).toMatchObject({
+      from: 'verifier',
+      to: 'reporter',
+      payload: { omegaRunId: 'omega-run-A-1' },
+    });
+    // order: verifier assigned after the repair→verifier handoff and before running → verifying
+    const order = r.store.events
+      .filter((e) => e.taskId === id)
+      .map((e) => (e.type === 'task.state_changed' ? `state:${String(e.data.to)}` : e.type))
+      .filter((t) => ['task.assigned', 'task.handoff', 'state:verifying'].includes(t));
+    expect(order).toEqual([
+      'task.handoff', // planner → repair
+      'task.assigned', // repair
+      'task.handoff', // repair → verifier
+      'task.assigned', // verifier
+      'state:verifying',
+      'task.handoff', // verifier → reporter
+    ]);
+  });
+
+  it('a retried task is dispatched to the verifier again with a new execution id and Omega run', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], verdicts: { A: ['rejected', 'accepted'] } });
+    await r.engine.start(session());
+    const id = r.taskIds.A as string;
+    const verifies = r.engine.assignmentsOf(id).filter((a) => a.stage === 'verify');
+    expect(verifies.map((a) => [a.executionId, a.omegaRunId])).toEqual([
+      [`x-${id}-1-verify`, 'omega-run-A-1'],
+      [`x-${id}-2-verify`, 'omega-run-A-2'],
+    ]);
+  });
+
+  it('unavailable verifier: verify stage never runs, task fails (AGENT_UNAVAILABLE), no PR, nothing stuck', async () => {
+    const r = await run({ issues: [[{ key: 'A' }, { key: 'B' }]], unavailable: ['verifier'] });
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('completed');
+    expect(r.verifyCalls.size).toBe(0);
+    for (const key of ['A', 'B']) {
+      const id = r.taskIds[key] as string;
+      expect(stateOf(r.store, id)).toMatchObject({ state: 'failed', stateReason: 'AGENT_UNAVAILABLE' });
+      expect(
+        r.store
+          .eventsOf('task.assigned')
+          .filter((e) => e.taskId === id)
+          .map((e) => e.agentId),
+      ).toEqual(['repair']);
+      expect(r.store.eventsOf('agent.failed').find((e) => e.taskId === id)).toMatchObject({
+        agentId: 'verifier',
+        error: { code: 'AGENT_UNAVAILABLE' },
+        data: { stage: 'verify' },
+      });
+    }
+    expect(r.svc.calls.some((c) => c.startsWith('pr:'))).toBe(false);
+    expect(r.timeline).toHaveLength(2); // repairs ran once each; no retry for a non-retryable error
+  });
+
+  it('dispatch failure (the dispatcher throws once): task is retried and accepted, other task unaffected', async () => {
+    const r = await run({ issues: [[{ key: 'A' }, { key: 'C' }]], limits: { maxConcurrentTasks: 1 } });
+    const original = r.dispatcher.dispatch.bind(r.dispatcher);
+    let thrown = false;
+    r.dispatcher.dispatch = async (t, stage) => {
+      if (stage === 'verify' && t.issueId === 'sonar:A' && !thrown) {
+        thrown = true;
+        throw new Error('dispatch exploded');
+      }
+      return original(t, stage);
+    };
+    await r.engine.start(session());
+    const a = r.taskIds.A as string;
+    expect(stateOf(r.store, a)).toMatchObject({ state: 'accepted', attempt: 2 });
+    expect(stateOf(r.store, r.taskIds.C)).toMatchObject({ state: 'accepted', attempt: 1 });
+    expect(r.store.eventsOf('agent.failed').find((e) => e.taskId === a)?.error?.message).toContain(
+      'dispatch exploded',
+    );
+    expect(
+      r.engine
+        .assignmentsOf(a)
+        .filter((x) => x.stage === 'verify')
+        .map((x) => x.executionId),
+    ).toEqual([`x-${a}-2-verify`]);
+  });
+});
+
+/** Seeds planned tasks directly (as a previous process would have left them) for resume tests. */
+async function seed(r: Awaited<ReturnType<typeof run>>, keys: string[]): Promise<Record<string, string>> {
+  const ids: Record<string, string> = {};
+  for (const key of keys) {
+    const i = issue(key);
+    const p = r.svc.planner.plan({
+      runId: RUN_ID,
+      repositoryId: REPO_ID,
+      baseSha: BASE_SHA,
+      discoveryTaskId: discoveryTaskIdOf(RUN_ID, 1),
+      issue: i,
+      risk: r.svc.risk.assess(i, {} as never),
+      prioritised: { issueId: i.issueId, score: 50, rank: 1, rationale: '', queue: 'executable' },
+      scan: {} as never,
+      maxAttempts: 2,
+    });
+    if (!p.ok) throw new Error('plan');
+    ids[key] = p.value.task.taskId;
+    r.taskIds[key] = p.value.task.taskId;
+    await r.store.update(RUN_ID, (s) => {
+      s.tasks[p.value.task.taskId] = { ...p.value.task, state: 'queued', attempt: 1 };
+      s.plans[p.value.plan.planId] = p.value.plan;
+    });
+  }
+  return ids;
+}
+
+const RECORD = (toResume: RecoveryRecord['toResume'] = []): RecoveryRecord => ({
+  runId: RUN_ID,
+  recoveredAt: new Date().toISOString(),
+  fromCheckpointSeq: 1,
+  completed: [],
+  toResume,
+  needsHuman: [],
+  outcome: 'recovered',
+});
+
+describe('Gemini #1: resume continues every recovered task (none stranded)', () => {
+  it('restart_stage, assigned-only, rerun_verification, reconcile_pr, leftover interrupt, exhausted', async () => {
+    let ids: Record<string, string> = {};
+    const r = await run({
+      issues: [[]],
+      recoveryApply: async ({ store, sm }) => {
+        const go = (k: string, to: Parameters<typeof sm.transition>[2], ctx = {}) =>
+          sm.transition(RUN_ID, ids[k] as string, to, ctx);
+        // A: crashed while running the repair → restart_stage (attempt+1)
+        await go('A', 'assigned');
+        await go('A', 'running');
+        await go('A', 'interrupted', { reason: 'crash' });
+        await go('A', 'retry_pending', { recovery: true, reason: 'restart_stage' });
+        // B: crashed right after assignment (nothing ran) → attempt unchanged
+        await go('B', 'assigned');
+        await go('B', 'interrupted', { reason: 'crash' });
+        await go('B', 'retry_pending', { recovery: true, reason: 'restart_stage' });
+        // C: crashed while verifying → rerun_verification
+        await go('C', 'assigned');
+        await go('C', 'running');
+        await go('C', 'verifying');
+        await go('C', 'interrupted', { reason: 'crash' });
+        await go('C', 'verifying', { recovery: true });
+        // D: accepted, PR reconciled by recovery → untouched
+        await store.update(RUN_ID, (s) => void ((s.tasks[ids.D as string] as Task).state = 'accepted'));
+        // E: interrupted and not reconciled by apply → human review, never guessed
+        await go('E', 'assigned');
+        await go('E', 'running');
+        await go('E', 'interrupted', { reason: 'crash' });
+        // F: restart_stage on its last attempt → failed(retries_exhausted)
+        await store.update(RUN_ID, (s) => void ((s.tasks[ids.F as string] as Task).attempt = 2));
+        await go('F', 'assigned');
+        await go('F', 'running');
+        await go('F', 'interrupted', { reason: 'crash' });
+        await go('F', 'retry_pending', { recovery: true, reason: 'restart_stage' });
+      },
+    });
+    ids = await seed(r, ['A', 'B', 'C', 'D', 'E', 'F']);
+    const out = await r.engine.resume(
+      session(),
+      RECORD([
+        { taskId: ids.A as string, action: 'restart_stage' },
+        { taskId: ids.B as string, action: 'restart_stage' },
+        { taskId: ids.C as string, action: 'rerun_verification' },
+        { taskId: ids.D as string, action: 'reconcile_pr' },
+        { taskId: ids.F as string, action: 'restart_stage' },
+      ]),
+    );
+    expect(out.state).toBe('completed');
+    expect(stateOf(r.store, ids.A)).toMatchObject({ state: 'accepted', attempt: 2 });
+    expect(stateOf(r.store, ids.B)).toMatchObject({ state: 'accepted', attempt: 1 });
+    expect(stateOf(r.store, ids.C)).toMatchObject({ state: 'accepted', attempt: 2 });
+    expect(stateOf(r.store, ids.D)?.state).toBe('accepted');
+    expect(r.timeline.some((t) => t.key === 'D')).toBe(false);
+    expect(stateOf(r.store, ids.E)).toMatchObject({
+      state: 'awaiting_human_review',
+      stateReason: 'not_reconciled_by_recovery',
+    });
+    expect(stateOf(r.store, ids.F)).toMatchObject({ state: 'failed', stateReason: 'retries_exhausted' });
+    const stranded = Object.values(r.tasks()).filter(
+      (t) => !['accepted', 'failed', 'skipped', 'cancelled', 'awaiting_human_review'].includes(t.state),
+    );
+    expect(stranded).toEqual([]);
+  });
+
+  it('resume without a RecoveryService is refused (RECOVERY_UNSAFE)', async () => {
+    const r = await run({ issues: [[]] });
+    await expect(r.engine.resume(session(), RECORD())).rejects.toThrow(/RECOVERY_UNSAFE/);
+  });
+});
+
+describe('Gemini #2: unavailable repair agent', () => {
+  it('does not consume the task budget and reports once per task, not every tick', async () => {
+    const r = await run({
+      issues: [[{ key: 'A' }, { key: 'B' }]],
+      unavailable: ['repair'],
+      limits: { maxTasksPerRun: 1 },
+    });
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('completed');
+    for (const k of ['A', 'B']) {
+      expect(stateOf(r.store, r.taskIds[k])?.state).toBe('queued');
+      expect(r.store.eventsOf('task.handoff_failed').filter((e) => e.taskId === r.taskIds[k])).toHaveLength(
+        1,
+      );
+    }
+    const summary = r.store.eventsOf('session.completed')[0]?.data.summary as { tasksStarted: number };
+    expect(summary.tasksStarted).toBe(0);
+    expect(r.store.eventsOf('limit.exceeded')).toHaveLength(0);
+  });
+
+  it('tasks start as soon as the agent is available again', async () => {
+    const r = await run({
+      issues: [[{ key: 'A' }]],
+      unavailable: ['repair'],
+      limits: { stopWhenIdle: false, maxDurationMinutes: 1, rediscoverEveryMinutes: 60 },
+    });
+    const s = session();
+    s.startedAt = new Date(Date.now() - 60_000 + 1_500).toISOString(); // deadline in 1.5 s
+    const done = r.engine.start(s);
+    await new Promise((res) => setTimeout(res, 150));
+    expect(stateOf(r.store, r.taskIds.A)?.state).toBe('queued');
+    await r.tracker.register(['repair']); // failed → initialising
+    await r.tracker.set('repair', 'idle');
+    await done;
+    expect(stateOf(r.store, r.taskIds.A)).toMatchObject({ state: 'accepted', attempt: 1 });
+    expect(r.store.eventsOf('task.handoff_failed')).toHaveLength(1);
+  });
+});
+
+describe('Gemini #6: discovery cut short by shutdown', () => {
+  it('is recorded interrupted (not failed) and the run ends stopped', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], discoverMs: 200 });
+    const done = r.engine.start(session());
+    await new Promise((res) => setTimeout(res, 50));
+    await r.engine.requestStop('SIGTERM');
+    const out = await done;
+    expect(out).toEqual({ state: 'stopped', reason: 'SIGTERM' });
+    const cycle = Object.values(r.store.states.get(RUN_ID)?.discoveries ?? {})[0];
+    expect(cycle?.state).toBe('interrupted');
+    expect(r.store.eventsOf('discovery.completed')[0]).toMatchObject({
+      status: 'info',
+      data: { state: 'interrupted' },
+    });
+  });
+
+  it('a genuine discovery failure (no stop requested) is still failed', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], discoverMs: 10 });
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('completed');
+    expect(Object.values(r.store.states.get(RUN_ID)?.discoveries ?? {})[0]?.state).toBe('completed');
+  });
+});
+
+const ACTIVE = ['assigned', 'running', 'verifying', 'retry_pending'];
+
+describe('no task or session stays active after an exception', () => {
+  it('discovery throws ⇒ cycle failed (not running), session failed, scout/planner not left running', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], discoverThrows: true });
+    const out = await r.engine.start(session());
+    expect(out).toEqual({ state: 'failed', reason: 'initial discovery failed' });
+    const cycle = Object.values(r.store.states.get(RUN_ID)?.discoveries ?? {})[0];
+    expect(cycle?.state).toBe('failed');
+    expect(cycle?.error?.message).toMatch(/scout crashed/);
+    expect(r.store.states.get(RUN_ID)?.session.state).toBe('failed');
+    expect(r.tracker.get('scout')?.status).not.toBe('running');
+  });
+
+  it('the reporter throws ⇒ the session still ends completed and agent.failed(reporter) is recorded', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], reportThrows: true });
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('completed');
+    expect(stateOf(r.store, r.taskIds.A)?.state).toBe('accepted');
+    expect(r.store.eventsOf('agent.failed').find((e) => e.agentId === 'reporter')?.error?.message).toMatch(
+      /reporter crashed/,
+    );
+    expect(r.tracker.get('reporter')?.status).not.toBe('running');
+    expect(r.store.eventsOf('session.completed')).toHaveLength(1);
+  });
+
+  it('the run loop throws (persistence fails mid-run) ⇒ session failed, active work interrupted, nothing running', async () => {
+    const r = await run({ issues: [[{ key: 'A' }, { key: 'B' }]], repairMs: 150 });
+    const done = r.engine.start(session());
+    await new Promise((res) => setTimeout(res, 60));
+    // The loop's own state read throws once (per-task writes are covered by the F46 tests).
+    const realLoad = r.store.load.bind(r.store);
+    let broken = true;
+    r.store.load = async (id) => {
+      if (broken) {
+        broken = false;
+        throw new Error('state.json unreadable');
+      }
+      return realLoad(id);
+    };
+    const out = await done;
+    expect(out.state).toBe('failed');
+    expect(out.reason).toMatch(/^crashed: /);
+    expect(r.engine.crashError).not.toBeNull();
+    expect(r.store.states.get(RUN_ID)?.session.state).toBe('failed');
+    const stuck = Object.values(r.tasks()).filter((t) => ACTIVE.includes(t.state));
+    expect(stuck).toEqual([]);
+  });
+});
+
+describe('F43 guarded assertion: never start a task with unmet dependencies', () => {
+  it('if scheduling ever offers a blocked task, the engine refuses to start it and fails the run closed', async () => {
+    const r = await run({
+      issues: [[{ key: 'A' }, { key: 'B' }]],
+      dependsOn: { B: 'A' },
+      repairMs: 100,
+      limits: { maxConcurrentTasks: 2 },
+    });
+    // Simulate a scheduling bug: TaskGraph.ready() also returns B while A is still unfinished.
+    const graph = (r.engine as unknown as { graph: { ready: (s: Record<string, string>) => string[] } })
+      .graph;
+    const realReady = graph.ready.bind(graph);
+    graph.ready = (states) => {
+      const ids = realReady(states);
+      const b = r.taskIds.B as string;
+      return states[b] === 'queued' && !ids.includes(b) ? [...ids, b] : ids;
+    };
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('failed');
+    expect(r.engine.crashError?.code).toBe('ILLEGAL_STATE');
+    expect(r.engine.crashError?.message).toMatch(/unmet dependencies/);
+    expect(r.timeline.some((t) => t.key === 'B')).toBe(false); // B never ran
+    expect(Object.values(r.tasks()).filter((t) => ACTIVE.includes(t.state))).toEqual([]);
+  });
+});
+
+describe('F43 concurrency limit under retries, failures and slow verification', () => {
+  it('8 tasks, maxConcurrentTasks 2, retries and a failure: never more than 2 tasks in an agent stage', async () => {
+    const keys = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+    const r = await run({
+      issues: [keys.map((key) => ({ key }))],
+      repairMs: 15,
+      verifyMs: 10,
+      repairFails: { B: 1, E: 1, H: 9 }, // B and E retried once, H exhausts its attempts
+      verdicts: { C: ['rejected', 'accepted'] },
+      limits: { maxConcurrentTasks: 2 },
+    });
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('completed');
+    expect(r.inFlight.peak).toBe(2);
+    expect(r.engine.peakConcurrency).toBeLessThanOrEqual(2);
+    expect(maxSimultaneous(r.timeline)).toBeLessThanOrEqual(2);
+    const states = Object.fromEntries(keys.map((k) => [k, stateOf(r.store, r.taskIds[k])?.state]));
+    expect(states).toMatchObject({ A: 'accepted', B: 'accepted', C: 'accepted', E: 'accepted', H: 'failed' });
+  });
+});
+
+describe('maxSimultaneous (the F43 metric)', () => {
+  it('counts the peak at one instant, not intervals intersecting one interval', () => {
+    expect(
+      maxSimultaneous([
+        { start: 0, end: 10 },
+        { start: 5, end: 20 },
+        { start: 15, end: 25 },
+      ]),
+    ).toBe(2);
+    expect(
+      maxSimultaneous([
+        { start: 0, end: 10 },
+        { start: 1, end: 10 },
+        { start: 2, end: 10 },
+      ]),
+    ).toBe(3);
+    expect(
+      maxSimultaneous([
+        { start: 0, end: 10 },
+        { start: 10, end: 20 },
+      ]),
+    ).toBe(1);
+  });
+});
+
+describe('F77: a stage that ignores the abort signal past the shutdown grace', () => {
+  it('its task ends interrupted (not running) and the session ends stopped; the late result changes nothing', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], repairIgnoresAbortMs: 2_600 });
+    const done = r.engine.start(session());
+    await new Promise((res) => setTimeout(res, 80));
+    const out = await r.engine.requestStop('SIGTERM'); // harness grace: 2 s
+    expect(out).toEqual({ state: 'stopped', reason: 'SIGTERM' });
+    expect(stateOf(r.store, r.taskIds.A)).toMatchObject({
+      state: 'interrupted',
+      stateReason: 'shutdown_grace_expired',
+    });
+    await done;
+    await new Promise((res) => setTimeout(res, 800)); // the abandoned stage returns now
+    expect(stateOf(r.store, r.taskIds.A)?.state).toBe('interrupted');
+    expect(r.store.states.get(RUN_ID)?.session.state).toBe('stopped');
+  });
+});
+
+describe('F41 / F42: repair → verifier handoff in the engine', () => {
+  const repairToVerifier = (r: Awaited<ReturnType<typeof run>>, key: string) =>
+    r.store.eventsOf('agent.message').filter((e) => e.taskId === r.taskIds[key] && e.data.from === 'repair');
+
+  it('success: messages keep the taskId, correlationId = repair executionId, receiver acks under the verify executionId', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]] });
+    await r.engine.start(session());
+    const id = r.taskIds.A as string;
+    expect(stateOf(r.store, id)?.state).toBe('accepted');
+    const [msg] = repairToVerifier(r, 'A');
+    expect(msg).toMatchObject({ taskId: id, executionId: executionIdOf(id, 1, 'repair') });
+    expect(
+      r.store
+        .eventsOf('task.handoff')
+        .filter((e) => e.taskId === id)
+        .map((e) => [e.data.from, e.data.to]),
+    ).toContainEqual(['repair', 'verifier']);
+    const ack = r.store
+      .eventsOf('agent.message')
+      .find((e) => e.taskId === id && e.data.type === 'ack' && e.data.from === 'verifier');
+    expect(ack?.executionId).toBe(executionIdOf(id, 1, 'verify'));
+  });
+
+  it('receiver rejects (unknown correlationId) ⇒ AGENT_MESSAGE_INVALID, verifier never runs, never accepted, no PR', async () => {
+    const r = await run({
+      issues: [[{ key: 'A' }, { key: 'B' }]],
+      handoffFault: { key: 'A', kind: 'reject', times: 9 },
+    });
+    const out = await r.engine.start(session());
+    expect(out.state).toBe('completed');
+    const id = r.taskIds.A as string;
+    expect(r.store.eventsOf('agent.message_rejected').some((e) => e.taskId === id)).toBe(true);
+    expect(stateOf(r.store, id)).toMatchObject({ state: 'failed', stateReason: 'AGENT_MESSAGE_INVALID' });
+    const visited = r.store
+      .eventsOf('task.state_changed')
+      .filter((e) => e.taskId === id)
+      .map((e) => e.data.to);
+    expect(visited).not.toContain('verifying');
+    expect(visited).not.toContain('accepted');
+    expect(r.verifyCalls.get('A') ?? 0).toBe(0);
+    expect(r.store.eventsOf('pr.created').some((e) => e.taskId === id)).toBe(false);
+    expect(stateOf(r.store, r.taskIds.B)?.state).toBe('accepted'); // other task untouched
+  });
+
+  it('persistence fails during the handoff ⇒ HANDOFF_FAILED, task retried (not verified on the failed attempt), then accepted', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], handoffFault: { key: 'A', kind: 'persist', times: 1 } });
+    await r.engine.start(session());
+    const id = r.taskIds.A as string;
+    expect(r.store.eventsOf('task.handoff_failed').find((e) => e.taskId === id)?.error?.code).toBe(
+      'HANDOFF_FAILED',
+    );
+    expect(stateOf(r.store, id)).toMatchObject({ state: 'accepted', attempt: 2 });
+    expect(r.verifyCalls.get('A')).toBe(1); // only the second attempt reached the verifier
+    const verifying = r.store
+      .eventsOf('task.state_changed')
+      .filter((e) => e.taskId === id && e.data.to === 'verifying')
+      .map((e) => e.executionId);
+    expect(verifying).toEqual([executionIdOf(id, 2, 'verify')]);
+  });
+
+  it('persistence fails on every attempt ⇒ failed(retries_exhausted), never accepted, no PR', async () => {
+    const r = await run({ issues: [[{ key: 'A' }]], handoffFault: { key: 'A', kind: 'persist', times: 9 } });
+    await r.engine.start(session());
+    const id = r.taskIds.A as string;
+    expect(stateOf(r.store, id)).toMatchObject({ state: 'failed', stateReason: 'retries_exhausted' });
+    expect(r.verifyCalls.get('A') ?? 0).toBe(0);
+    expect(r.store.eventsOf('pr.created')).toHaveLength(0);
   });
 });

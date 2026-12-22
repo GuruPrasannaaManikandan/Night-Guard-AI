@@ -15,6 +15,8 @@ export interface ScriptOptions {
   scoutHandsOff?: boolean;
   /** throw from the model for these agents */
   failAgents?: string[];
+  /** delay every model turn of these agents (ms), honouring the request's abort signal */
+  delayMs?: Partial<Record<string, number>>;
   id?: string;
 }
 
@@ -25,8 +27,10 @@ export function nightguardModel(opts: ScriptOptions = {}) {
   let n = 0;
   return functionModel({
     id: opts.id ?? 'scripted',
-    respond: (req): ScriptedReply | string | Error => {
+    respond: async (req): Promise<ScriptedReply | string | Error> => {
       const agentId = req.agent.id;
+      const delay = opts.delayMs?.[agentId];
+      if (delay) await new Promise((r) => setTimeout(r, delay));
       if (opts.failAgents?.includes(agentId)) return new Error(`model unavailable for ${agentId}`);
       const last = req.messages.at(-1);
       if (typeof last?.content === 'string' && last.content.includes('Health check')) return 'OK';

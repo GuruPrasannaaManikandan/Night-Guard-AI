@@ -51,7 +51,9 @@ describe('EventBus (D9)', () => {
 
   it('rejects events without a valid runId or with an unknown type', async () => {
     const bus = new DefaultEventBus({ store: new MemoryStateStore(), redactor: REDACTOR });
-    await expect(bus.emit({ runId: 'nope', type: 'session.started', data: {} })).rejects.toThrow(/runId/);
+    await expect(
+      bus.emit({ runId: 'nope', type: 'session.started', data: { options: {}, baseSha: 'abc' } }),
+    ).rejects.toThrow(/runId/);
     await expect(bus.emit({ runId: RUN_ID, type: 'made.up' as never, data: {} })).rejects.toThrow(
       /unknown event type/,
     );
@@ -63,9 +65,40 @@ describe('EventBus (D9)', () => {
     const bus = new DefaultEventBus({ store, redactor: REDACTOR });
     let called = false;
     bus.subscribe(() => (called = true));
-    await expect(bus.emit({ runId: RUN_ID, type: 'session.started', data: {} })).rejects.toThrow(
-      /appendEvent/,
-    );
+    await expect(
+      bus.emit({ runId: RUN_ID, type: 'session.started', data: { options: {}, baseSha: 'abc' } }),
+    ).rejects.toThrow(/appendEvent/);
     expect(called).toBe(false);
+  });
+});
+
+describe('D10: per-event data schema validation', () => {
+  it('rejects an event whose data misses a required field; nothing is stored or delivered', async () => {
+    const store = new MemoryStateStore();
+    const bus = new DefaultEventBus({ store, redactor: REDACTOR });
+    let called = false;
+    bus.subscribe(() => (called = true));
+    await expect(
+      bus.emit({ runId: RUN_ID, type: 'task.state_changed', data: { from: 'queued' } }),
+    ).rejects.toThrow(/AGENT_MESSAGE_INVALID.*task\.state_changed.*to/);
+    await expect(
+      bus.emit({ runId: RUN_ID, type: 'task.assigned', data: { agentId: 'nobody', stage: 'repair' } }),
+    ).rejects.toThrow(/agentId/);
+    expect(store.eventsOf('task.state_changed')).toHaveLength(0);
+    expect(store.eventsOf('task.assigned')).toHaveLength(0);
+    expect(called).toBe(false);
+  });
+
+  it('accepts valid data with extra fields, and event types other owners have not given a schema yet', async () => {
+    const store = new MemoryStateStore();
+    const bus = new DefaultEventBus({ store, redactor: REDACTOR });
+    await bus.emit({
+      runId: RUN_ID,
+      type: 'task.state_changed',
+      data: { from: 'queued', to: 'assigned', extra: 1 },
+    });
+    await bus.emit({ runId: RUN_ID, type: 'plan.created', data: {} }); // Chetan's event: no schema registered
+    expect(store.eventsOf('task.state_changed')[0]?.data).toMatchObject({ extra: 1 });
+    expect(store.eventsOf('plan.created')).toHaveLength(1);
   });
 });
