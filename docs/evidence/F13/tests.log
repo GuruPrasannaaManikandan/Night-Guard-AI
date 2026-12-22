@@ -1,0 +1,43 @@
+
+> library-desk@1.0.0 build
+> node scripts/build.mjs
+
+built 28 files
+
+> library-desk@1.0.0 test
+> node --test "test/*.test.js"
+
+✔ isbn (0.8345ms)
+✔ catalogue (8.2065ms)
+✔ search (0.248834ms)
+✔ csv and import (0.443ms)
+✔ shelves (0.2035ms)
+✔ inventory (0.1935ms)
+✔ reviews (0.220042ms)
+✔ suggestions (0.194916ms)
+✔ tags (0.272625ms)
+✔ stats (1.188791ms)
+✔ money (0.41175ms)
+✔ calendar (1.003666ms)
+✔ paging (0.190416ms)
+✔ config (0.162583ms)
+✔ events (0.177833ms)
+✔ rooms (0.451792ms)
+✔ receipts (0.204833ms)
+✔ transfers (7.703042ms)
+✔ reports (0.317375ms)
+✔ members (1.490791ms)
+✔ loans (0.742792ms)
+✔ fines (0.187083ms)
+✔ holds (0.212959ms)
+✔ permissions (0.175791ms)
+✔ notices (0.308667ms)
+✔ contacts (0.221833ms)
+ℹ tests 26
+ℹ suites 0
+ℹ pass 26
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 90.981083
