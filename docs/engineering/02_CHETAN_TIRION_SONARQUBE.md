@@ -8,7 +8,7 @@
 | Developer | **Chetan Kumar G** |
 | Primary functions | F07–F15 (M2 Technical Debt Detection and Repair), F47–F53 (M7 Tirion Integration), F31–F38 (M5 Dependency Monitoring) |
 | Priority | F07–F15, F47–F53 P0 · F31–F33, F38 P1 · F34–F37 P2 (deferred) |
-| Status | all `planned` |
+| Status | F07–F15, F31–F33, F38, F47–F53 `implemented`; F34–F37 deferred (P2). Nothing is `verified` yet: see [evidence](../evidence/02-chetan-status.md) |
 
 ---
 
@@ -100,13 +100,14 @@ tirion
   --mode build
   --prompt-permission-mode fail-on-ask
   --format result-json
-  --result-file runs/<runId>/tirion/<executionId>.result.json
+  --result-file <absolute runsDir>/<runId>/tirion/<executionId>.result.json
   --timeout <tirion.timeoutSec>               # default 900
   --max-model-requests <tirion.maxModelRequests>  # default 60
   --no-subagents
-  --allow-network=deny                        # repair needs no network; confirm under V-TI-01
   [extraArgs from config]
 ```
+
+Confirmed on Tirion 0.6.0.998 ([transcript](../evidence/spikes/tirion-cli.md)): `--allow-network` is left out on purpose. Without it network requests are refused; `--allow-network=deny` would approve a host named "deny". `--result-file` must be absolute, because a relative path is resolved against `--cd` and lands inside the worktree.
 
 ```ts
 export interface TirionInvocation { executionId: string; taskId: TaskId; runId: RunId; attempt: number; workspace: Workspace; prompt: RepairPrompt; timeoutSec: number; }
@@ -130,8 +131,8 @@ export interface TirionAdapter {
 | 3 | `TIRION_UNKNOWN_SESSION` | no | `failed` |
 | 75 | `TIRION_CONNECTION_LOST` | yes | `retry_pending` |
 | 130 or supervisor `cancelled` | `TIRION_INTERRUPTED` | via recovery | `interrupted` |
-| 143 or supervisor `timed_out` | `TIRION_TIMEOUT` | yes | `retry_pending` |
-| binary missing (ENOENT) | `TIRION_NOT_INSTALLED` | no | session `failed_to_start` (caught by doctor) |
+| 143 or supervisor `timed_out` (143 is also SIGTERM, so the supervisor status is checked first) | `TIRION_TIMEOUT` | yes | `retry_pending` |
+| binary missing (Omega reports exit 1 and `spawn … ENOENT`) | `TIRION_NOT_INSTALLED` | no | session `failed_to_start` (caught by doctor) |
 | "no provider is configured" in stderr | `TIRION_AUTH_MISSING` | no | `failed` |
 | result file missing/invalid JSON | `TIRION_OUTPUT_MALFORMED` | yes | `retry_pending` |
 
@@ -264,7 +265,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Mandatory technology; source of issues and the quality gate. |
 | **Dependencies** | F89 |
 | **Expected behaviour** | Authenticates with `SONAR_TOKEN` (Bearer), calls `GET /api/authentication/validate` and `GET /api/components/show?component=<projectKey>` on SonarQube Cloud. |
@@ -281,7 +282,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | The P0 workflow starts from real issues. |
 | **Dependencies** | F07 |
 | **Expected behaviour** | Pages through `GET /api/issues/search?componentKeys=<key>&organization=<org>&resolved=false&p=&ps=500` until `total` reached. |
@@ -298,7 +299,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Risk and prioritisation require a category. |
 | **Dependencies** | F08 |
 | **Expected behaviour** | Maps each `SonarIssue` to `MaintenanceIssue.category` (`bug\|vulnerability\|code_smell\|security_hotspot\|unknown`) using documented rules; original type/severity kept verbatim. |
@@ -314,7 +315,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Safety: decides what may be repaired unattended. |
 | **Dependencies** | F09, F03 |
 | **Expected behaviour** | Scores risk with deterministic rules (category, severity, file path patterns, file size, test coverage presence, rule allow-list) and records an explanation; Planning agent may add an LLM note but cannot lower a rule-based `high`. |
@@ -330,7 +331,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Orders the overnight queue within limits. |
 | **Dependencies** | F10 |
 | **Expected behaviour** | Sorts eligible issues by documented score: severityWeight*4 + riskInverse*3 + repairability*2 - estimatedEffortMinutes/30; ties by issue key. |
@@ -346,7 +347,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Produces the task contract Omega executes. |
 | **Dependencies** | F11, F03, F45 |
 | **Expected behaviour** | Creates a `RepairPlan` and a `Task` per executable issue; `taskId` is deterministic (see INTEGRATION_MATRIX §6.2). |
@@ -362,7 +363,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Core value; mandatory Tirion usage. |
 | **Dependencies** | F12, F47-F53, F61 |
 | **Expected behaviour** | `RepairService.execute(plan)` prepares the worktree and calls `TirionAdapter.run`, then records changed files from `git diff --name-only <baseSha>`. |
@@ -378,7 +379,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Confirms the target issue is gone, not just that the build passes. |
 | **Dependencies** | F13, F57, F58 |
 | **Expected behaviour** | After the M8 pipeline runs, queries SonarQube for the original rule at the same component on the repair branch/PR analysis and records `issueResolved: true\|false\|inconclusive`. |
@@ -395,7 +396,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Needed for reports and retries. |
 | **Dependencies** | F63, F70 |
 | **Expected behaviour** | Appends a `RepairAttemptRecord` per attempt through `StateStore.appendHistory`; never overwrites. |
@@ -413,7 +414,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P1 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P1 · Chetan Kumar G · implemented |
 | **Priority rationale** | Basic dependency reporting is P1. |
 | **Dependencies** | F03 |
 | **Expected behaviour** | Parses `package.json` + `package-lock.json`/`pnpm-lock.yaml` (npm ecosystem only in hackathon scope). |
@@ -429,7 +430,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P1 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P1 · Chetan Kumar G · implemented |
 | **Priority rationale** | P1 reporting. |
 | **Dependencies** | F31 |
 | **Expected behaviour** | Runs `npm outdated --json` in the workspace (exit code 1 with JSON output is expected when outdated packages exist). |
@@ -445,7 +446,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P1 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P1 · Chetan Kumar G · implemented |
 | **Priority rationale** | P1 reporting. |
 | **Dependencies** | F31 |
 | **Expected behaviour** | Runs `npm audit --json` and maps advisories. |
@@ -529,7 +530,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P1 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P1 · Chetan Kumar G · implemented |
 | **Priority rationale** | Report of detected items is P1; executed updates section empty until P2. |
 | **Dependencies** | F31-F33, F84 |
 | **Expected behaviour** | Adds a dependency section to the report model distinguishing detected vs executed. |
@@ -547,7 +548,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Mandatory technology. |
 | **Dependencies** | F89 |
 | **Expected behaviour** | Detects `tirion` on PATH (`tirion --version`), checks provider (`tirion auth status --json`), then invokes headless: `tirion --prompt - --cd <worktree> --mode build --format result-json --prompt-permission-mode fail-on-ask --timeout <s> --result-file <path>` under Omega `SubagentSupervisor` (prompt text delivered on stdin). |
@@ -564,7 +565,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Quality of repair depends on it. |
 | **Dependencies** | F12 |
 | **Expected behaviour** | `PromptBuilder.build(plan)` renders a versioned template (`prompts/repair.v1.md`) with issue, rule, file/line, snippets, constraints, done-criteria. |
@@ -580,7 +581,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Mandatory Tirion doing real work. |
 | **Dependencies** | F47, F61 |
 | **Expected behaviour** | After Tirion exits, computes `git diff --name-only` and `git status --porcelain` inside the worktree; verifies every path is within the worktree and not in `protectedPaths`. |
@@ -596,7 +597,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Bounded, secret-free context. |
 | **Dependencies** | F48, F03 |
 | **Expected behaviour** | Collects file snippets (+/- 40 lines around issue line, max 400 lines total), rule description (`api/rules/show`), and embeds them in the prompt text; runs `Redactor` over all text. |
@@ -612,7 +613,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Traceability and recovery of Tirion runs. |
 | **Dependencies** | F47, F63 |
 | **Expected behaviour** | Persists `TirionExecutionRecord` at start (status `running`) and end; uses Omega `FileSubagentSessionStore` session id + NightGuard `executionId`. |
@@ -628,7 +629,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Evidence for reports. |
 | **Dependencies** | F51 |
 | **Expected behaviour** | Parses `--result-file` JSON, captures stderr tail (last 200 lines, redacted), links ChangeSet. |
@@ -644,7 +645,7 @@ Each block below is the binding acceptance specification for one function you ow
 
 | Field | Specification |
 |---|---|
-| **Priority / owner / status** | P0 · Chetan Kumar G · planned |
+| **Priority / owner / status** | P0 · Chetan Kumar G · implemented |
 | **Priority rationale** | Safety of the repair stage. |
 | **Dependencies** | F47-F52 |
 | **Expected behaviour** | Maps exit codes: 0 ok, 1 `TIRION_FAILED` (or `TIRION_PERMISSION_DENIED` when classification `permission_fail`), 2 `TIRION_BAD_INVOCATION` (non-retryable), 3 `TIRION_UNKNOWN_SESSION`, 75 `TIRION_CONNECTION_LOST` (retryable), 130/143 `TIRION_INTERRUPTED`/`TIRION_TIMEOUT`. |
