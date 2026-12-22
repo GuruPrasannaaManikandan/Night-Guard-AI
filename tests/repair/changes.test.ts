@@ -1,5 +1,5 @@
 /** F49 on real git worktrees; F14 matching rules. */
-import { appendFileSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { MaintenanceIssue, SonarIssue } from '../../src/contracts/maintenance.js';
@@ -12,7 +12,7 @@ const repo = targetRepo({
   'src/a.ts': 'export const a = 1;\n',
   'src/b.ts': 'export const b = 1;\n',
   '.github/workflows/ci.yml': 'on: push\n',
-  '.gitignore': 'dist\n',
+  '.gitignore': 'dist\n.env\nnode_modules\n',
 });
 let n = 0;
 async function detect(
@@ -45,6 +45,14 @@ describe('F49 ChangeDetector', () => {
     const d = await detect((p) => writeFileSync(join(p, 'dist'), 'x'));
     expect(d).toMatchObject({ violations: [], changeSet: { files: [] } });
   });
+  it('ignores what a build leaves in ignored directories, lockfiles of installed packages included', async () => {
+    const d = await detect((p) => {
+      edit(p);
+      mkdirSync(join(p, 'node_modules/x'), { recursive: true });
+      writeFileSync(join(p, 'node_modules/x/package-lock.json'), '{}');
+    });
+    expect(d.violations).toEqual([]);
+  });
   it.each([
     ['another file', (p: string) => appendFileSync(join(p, 'src/b.ts'), '//'), /b\.ts is outside the plan/],
     ['a new file', (p: string) => writeFileSync(join(p, 'src/new file.ts'), ''), /new file\.ts is outside/],
@@ -54,6 +62,11 @@ describe('F49 ChangeDetector', () => {
       /protected/,
     ],
     ['a new .env', (p: string) => writeFileSync(join(p, '.env.local'), 'A=1'), /protected/],
+    [
+      'a git-ignored .env',
+      (p: string) => writeFileSync(join(p, '.env'), 'A=1'),
+      /\.env \(ignored by git\).*protected/,
+    ],
     ['a deletion', (p: string) => rmSync(join(p, 'src/a.ts')), /was deleted/],
     ['a commit', (p: string) => (edit(p), git(p, 'commit', '-qam', 'x')), /1 commit\(s\) were created/],
     ['a branch switch', (p: string) => (edit(p), git(p, 'switch', '-qc', `o${n}`)), /branch changed/],

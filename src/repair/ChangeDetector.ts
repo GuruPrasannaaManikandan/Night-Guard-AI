@@ -77,6 +77,15 @@ export class ChangeDetector {
           violations.push(`${c.path} became a link`);
         }
       }
+      // `add -A` skips ignored files. They cannot reach a commit, but a protected one (`.env`) can change what
+      // the build and the tests see. The worktree is reset before each run, so it comes from this repair.
+      // Whole ignored directories (`node_modules/`) are listed by name only.
+      const list = ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'];
+      const ignored = await git(ws.path, list);
+      for (const path of ignored.split('\0').filter(Boolean)) {
+        const glob = this.protectedBy(path);
+        if (glob) violations.push(`${path} (ignored by git) matches protected path ${glob}`);
+      }
       await mkdir(dirname(patchPath), { recursive: true });
       await writeFile(patchPath, this.o.redactor.redact(await diff(['--binary'])));
       return {
