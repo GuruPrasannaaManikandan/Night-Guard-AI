@@ -227,6 +227,32 @@ describe('TaskRegistry (F66) and IdempotencyLedger (F71)', () => {
     expect(types).toContain('task.deduplicated');
   });
 
+  it('the next night: an issue with an open PR gets no second one, although main moved', async () => {
+    const pullRequest = {
+      number: 7,
+      url: 'u',
+      head: 'h',
+      base: 'main',
+      draft: true,
+      createdAt: new Date().toISOString(),
+      reused: false,
+    };
+    // taskId contains the base SHA, so the same issue has another taskId once main has moved
+    const first = task('moved', { state: 'accepted', pullRequest });
+    const second = { ...task('other'), issueId: first.issueId, runId: 'ng-20261223-000000-000002' };
+    expect(second.taskId).not.toBe(first.taskId);
+    const tonight = async (o: { open: boolean; repositoryId?: string }) => {
+      const { store, bus } = await fileHarness([first]);
+      const s = session(second.runId);
+      await store.createRun({ ...s, repositoryId: o.repositoryId ?? s.repositoryId });
+      const reg = new FileTaskRegistry({ store, bus, isPullRequestOpen: async () => o.open });
+      return (await reg.upsert(second.runId, second)).action;
+    };
+    expect(await tonight({ open: true })).toBe('skipped_completed');
+    expect(await tonight({ open: false })).toBe('created'); // closed without fixing the issue
+    expect(await tonight({ open: true, repositoryId: 'fedcba654321' })).toBe('created'); // another repository
+  });
+
   it('ledger survives restart and runs an op once', async () => {
     const file = path.join(tmpDir(), 'ledger.json');
     let calls = 0;
