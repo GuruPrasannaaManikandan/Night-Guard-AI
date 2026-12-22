@@ -16,6 +16,7 @@ import {
   IssuesSearchSchema,
   ProjectStatusSchema,
   RuleShowSchema,
+  SettingsSchema,
   ValidateSchema,
 } from './types.js';
 import type { RawIssue, RawProjectStatus } from './types.js';
@@ -75,6 +76,8 @@ export interface SonarClient {
   getCeTask(id: string): Promise<Result<CeTaskStatus>>;
   /** `undefined` when the branch was never analysed. An issue search answers "0 issues" for such a branch. */
   getBranchType(name: string): Promise<Result<SonarBranchType | undefined>>;
+  /** Project settings by key; a key without a value is absent. */
+  getSettings(keys: readonly string[]): Promise<Result<Record<string, string>>>;
   getQualityGate(q: QualityGateQuery): Promise<Result<QualityGateResult>>;
   /** The unmapped `projectStatus`; Deeraj's SonarAnalysis maps it himself (see `sonarAnalysisPort`). */
   getProjectStatus(q: QualityGateQuery): Promise<Result<RawProjectStatus>>;
@@ -222,6 +225,19 @@ export class HttpSonarClient implements SonarClient {
     const branch = r.value.branches.find((b) => b.name === name);
     if (!branch) return ok(undefined);
     return ok(branch.type === 'SHORT' || branch.type === 'LONG' ? branch.type : 'unknown');
+  }
+
+  async getSettings(keys: readonly string[]): Promise<Result<Record<string, string>>> {
+    const r = await this.get(
+      '/api/settings/values',
+      { component: this.o.config.projectKey, keys: keys.join(',') },
+      'settings.values',
+      SettingsSchema,
+    );
+    if (!r.ok) return r;
+    const out: Record<string, string> = {};
+    for (const s of r.value.settings) if (s.value !== undefined) out[s.key] = s.value;
+    return ok(out);
   }
 
   async getProjectStatus(q: QualityGateQuery): Promise<Result<RawProjectStatus>> {

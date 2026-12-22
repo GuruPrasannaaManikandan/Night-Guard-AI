@@ -48,14 +48,19 @@ export function parseJUnit(xml: string): TestCaseResult[] {
   return out;
 }
 
-/** Summary from vitest / jest output when no JUnit report is configured. */
+/** Summary from vitest / jest / node:test output when no JUnit report is configured. */
 export function parseSummaryLine(
   text: string,
 ): { passed: number; failed: number; skipped: number } | undefined {
   // eslint-disable-next-line no-control-regex -- strips ANSI colour codes from runner output
   const clean = text.replace(/\x1b\[[0-9;]*m/g, '');
   const vitest = /Tests\s+(.*)\((\d+)\)/.exec(clean) ?? /Tests:\s+(.*?)(\d+) total/.exec(clean);
-  if (!vitest) return undefined;
+  if (!vitest) {
+    const node = (name: string) => new RegExp(`^(?:#|ℹ) ${name} (\\d+)$`, 'm').exec(clean)?.[1];
+    const [passed, failed] = [node('pass'), node('fail')];
+    if (passed === undefined || failed === undefined) return undefined;
+    return { passed: +passed, failed: +failed, skipped: +(node('skipped') ?? 0) + +(node('todo') ?? 0) };
+  }
   const line = vitest[1]!;
   const n = (re: RegExp) => Number(re.exec(line)?.[1] ?? 0);
   return {

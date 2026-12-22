@@ -37,11 +37,15 @@ Every change is **additive or type-compatible** unless marked ⚠.
 
 ## Sign-off
 
-| Owner | Items | Decision |
-|---|---|---|
-| Deeraj | C1, C4, C5, C6, C9, C10, **C11**, **C12**, **C14**, **C15**, **C20**, **C21**, **C22**, C23, **C25**, **C27** | pending |
-| Chetan | C1, C3, C8, C9, C20, C23, C24 | pending |
-| Agneay | C1, C2, C4, C7, C8, **C13**, **C18**, C20, **C22**, **C23**, **C24**, **C26**, **C27**, **C28** | pending |
-| Prasannaa | all (author) | proposed |
+Recorded on [issue #6](https://github.com/GuruPrasannaaManikandan/Night-Guard-AI/issues/6), 2026-12-22.
 
-The same decisions D1–D18 are also in the shared review doc (sign-off table with dropdowns).
+| Owner | Approved | No answer yet |
+|---|---|---|
+| Deeraj | C1, C4, C5, C6, C9, C10, C11, C14, C15, C20, C21, C22, C23, C25, C27; C12 with the signature that `FileStateStore.readArtifact` has | none |
+| Chetan | C1, C3, C8, C9, C20, C23, C24; events `pr.opened`, `pr.updated`, `pr.closed` and `PullRequestRecord.body?` (part of C26) | rest of C26 |
+| Agneay | C1, C2, C4, C7, C8, C13, C18, C20, C22, C23, C24 | C26, C27, C28 |
+| Prasannaa | author of the proposals | confirmation of C25 to C28 |
+
+- **C23 is complete:** the engine emits one `pr.failed` for every accepted repair that could not be published, and `PrService` emits none.
+- **C24:** the owners approved an event `session.resumed`; the code reaches the same with `recovery.completed` and `afterSeq`, without a new event.
+- **Ctrl+C** (question 4 on the issue): the first one stops the run in order and is 0, a second one forces 130, as Agneay proposed and F77 says.

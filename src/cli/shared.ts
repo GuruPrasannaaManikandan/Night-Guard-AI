@@ -10,7 +10,7 @@ import { exitCodeFor } from '../orchestration/index.js';
 import type { RunSessionOutcome } from '../orchestration/index.js';
 import { FileStateStore } from '../persistence/FileStateStore.js';
 import { defaultCliIo, type CliDeps, type CliIo } from './deps.js';
-import { EXIT_SIGINT, type ExitCode } from './exitCodes.js';
+import type { ExitCode } from './exitCodes.js';
 
 /** States of a session whose process should be alive. */
 export const LIVE_SESSION_STATES: readonly SessionState[] = ['starting', 'running', 'stopping', 'recovering'];
@@ -68,9 +68,9 @@ export function reportFailure(io: CliIo, error: NightGuardError, json?: boolean,
   return code ?? (exitCodeFor(error) as ExitCode);
 }
 
-/** Tells the user how a session ended. Ctrl+C is 130 for the CLI, although the session stopped cleanly. */
+/** Tells the user how a session ended. A first Ctrl+C stops it in order (0); a second one forces 130 (F77). */
 export function reportOutcome(io: CliIo, out: RunSessionOutcome, json?: boolean): ExitCode {
-  const code = (out.state === 'stopped' && out.reason === 'SIGINT' ? EXIT_SIGINT : out.exitCode) as ExitCode;
+  const code = out.exitCode as ExitCode;
   if (json) {
     io.stdout(JSON.stringify({ ...out, exitCode: code }));
     return code;

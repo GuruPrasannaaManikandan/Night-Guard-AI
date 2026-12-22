@@ -16,6 +16,7 @@ import type { Readable } from 'node:stream';
 import spawn from 'cross-spawn';
 import type { CommandResult } from '../contracts/verification.js';
 import { makeError, NightGuardFailure } from '../core/errors.js';
+import { SECRET_ENV } from '../core/secretEnv.js';
 
 const C = 'verification/CommandRunner';
 
@@ -37,7 +38,6 @@ export const OUTPUT_CAP_BYTES = 10 * 1024 * 1024;
 /** How long to wait for output after the program ended, when something it started still holds the pipes. */
 const DRAIN_MS = 5_000;
 const META = /[;|&><$`]/;
-const SECRET_ENV = /^(GITHUB_TOKEN|SONAR_TOKEN|.*_API_KEY|TIRION_CREDENTIALS_JSON|OMEGA_STORE_KEY)$/i;
 
 const invalid = (msg: string, command?: string) =>
   new NightGuardFailure(

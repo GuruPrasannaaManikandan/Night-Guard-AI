@@ -58,10 +58,11 @@ export class WorkspaceManager {
 
   /**
    * File modes are ignored: installing dependencies marks the `bin` files of a repository's own packages as
-   * executable, which is neither part of a repair nor a reason to reject one.
+   * executable, which is neither part of a repair nor a reason to reject one. Paths are not quoted, or a file
+   * with an accent in its name would look like one outside the plan.
    */
   private async g(args: string[], cwd = this.o.targetRepo): Promise<string> {
-    const r = await this.o.git.run(cwd, ['-c', 'core.fileMode=false', ...args]);
+    const r = await this.o.git.run(cwd, ['-c', 'core.fileMode=false', '-c', 'core.quotePath=false', ...args]);
     if (r.exitCode !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`);
     return r.stdout.trim();
   }

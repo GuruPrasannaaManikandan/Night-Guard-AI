@@ -78,6 +78,20 @@ describe('HttpSonarClient', () => {
     expect(urls[0]?.searchParams.get('project')).toBe('org_demo');
   });
 
+  it('reads project settings', async () => {
+    // Shape recorded from sonarcloud.io for demo-target, 2026-12-22.
+    const settings = [
+      { key: 'sonar.autoscan.enabled', value: 'false', parentValue: 'true', parentOrigin: 'INSTANCE' },
+      { key: 'multi', values: ['a'] },
+    ];
+    const { c, urls } = await client((_u, res) => send(res, 200, { settings }));
+    expect(await c.getSettings(['sonar.autoscan.enabled', 'multi'])).toEqual({
+      ok: true,
+      value: { 'sonar.autoscan.enabled': 'false' },
+    });
+    expect(urls[0]?.searchParams.get('component')).toBe('org_demo');
+  });
+
   it.each([
     [401, 'SONAR_AUTH_FAILED', 0],
     [403, 'SONAR_FORBIDDEN', 0],

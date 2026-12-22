@@ -84,6 +84,12 @@ describe('Test output parsing (F24, F55)', () => {
       failed: 1,
       skipped: 2,
     });
+    // `node --test`, as demo-target runs it
+    expect(parseSummaryLine('ℹ tests 26\nℹ suites 0\nℹ pass 25\nℹ fail 1\nℹ skipped 0\nℹ todo 0\n')).toEqual({
+      passed: 25,
+      failed: 1,
+      skipped: 0,
+    });
     expect(parseSummaryLine('Tests:       2 failed, 10 passed, 12 total')).toEqual({
       passed: 10,
       failed: 2,

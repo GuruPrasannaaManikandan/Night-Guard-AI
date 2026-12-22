@@ -42,6 +42,7 @@ import type { TaskAssignment, TaskDispatcher } from './TaskDispatcher.js';
 const C = 'orchestration/WorkflowEngine';
 const TICK_MS = 5_000;
 const SHUTDOWN_GRACE_MS = 30_000;
+const DISCOVERY_RETRY_MS = 30_000;
 const ACTIVE_STATES: readonly TaskState[] = ['assigned', 'running', 'verifying'];
 const INTERRUPT_TRIES = 3;
 
@@ -74,6 +75,8 @@ export interface WorkflowEngineDeps {
   now?: () => number;
   tickMs?: number;
   shutdownGraceMs?: number;
+  /** Wait before a failed first discovery is tried again; default 30 s. */
+  discoveryRetryMs?: number;
 }
 
 export type EngineOutcome = {
@@ -100,6 +103,7 @@ export class WorkflowEngine {
   private readonly startedIds = new Set<TaskId>();
   private budgetReported = false;
   private cycle = 0;
+  private lastDiscoveryRetryable = false;
   private maxConcurrentObserved = 0;
   private done: Promise<EngineOutcome> | null = null;
 
@@ -223,7 +227,7 @@ export class WorkflowEngine {
 
   /** A task accepted before a crash whose PR was never created. A failure is recorded, never swallowed. */
   private async publishRecovered(t: Task): Promise<void> {
-    const { runId, bus } = this.d;
+    const { runId } = this.d;
     let result: VerificationResult | undefined;
     let readError: unknown;
     try {
@@ -254,7 +258,6 @@ export class WorkflowEngine {
       { runId, taskId: t.taskId, ...(readError !== undefined ? { cause: readError } : {}) },
     );
     await this.recordPublish(t.taskId, fail(error));
-    await bus.emit({ runId, type: 'pr.failed', taskId: t.taskId, status: 'failed', error, data: {} });
   }
 
   /**
@@ -433,7 +436,16 @@ export class WorkflowEngine {
 
     if (resuming) await this.skipDoomedDependents(state);
     if (!resuming || (await this.discoveryCutShort(state))) {
-      const first = await this.discover();
+      let first = await this.discover();
+      // Everything depends on the first discovery, and a model may miss a tool call or a service may be busy.
+      for (
+        let n = 1;
+        !first && !this.stopReason && this.lastDiscoveryRetryable && n < limits.maxAttempts;
+        n++
+      ) {
+        await this.waitForChange(this.d.discoveryRetryMs ?? DISCOVERY_RETRY_MS);
+        if (!this.stopReason) first = await this.discover();
+      }
       if (!first && Object.keys((await this.load()).tasks).length === 0 && !this.stopReason) {
         return this.finish({ state: 'failed', reason: 'initial discovery failed' });
       }
@@ -690,6 +702,7 @@ export class WorkflowEngine {
     // A discovery cut short by a stop request is `interrupted`, not `failed` (DiscoveryCycle.state).
     const state: 'completed' | 'failed' | 'interrupted' =
       requested === 'failed' && this.stopReason ? 'interrupted' : requested;
+    this.lastDiscoveryRetryable = error?.retryable ?? false;
     const { runId, store, bus } = this.d;
     await store.update(runId, (s) => {
       const c = s.discoveries[dt];
@@ -911,7 +924,7 @@ export class WorkflowEngine {
 
     task = await sm.transition(runId, taskId, 'accepted', { verification: result, executionId: verifyExec });
     // ---- publish (task is accepted: PrService guard, doc 03 §2). A PR failure never un-accepts the repair;
-    // it is recorded on the task (PrService emits pr.failed) and reconciled by recovery (`reconcile_pr`).
+    // it is recorded on the task with one `pr.failed` event (C23) and reconciled by recovery (`reconcile_pr`).
     await this.publish(task, workspace, result);
     return this.finished(taskId, 'publish', 'accepted');
   }
@@ -932,17 +945,36 @@ export class WorkflowEngine {
     await this.recordPublish(taskId, pub);
   }
 
+  /** C23: whatever kept an accepted repair from being published, it is one error code and one event. */
   private async recordPublish(taskId: TaskId, pub: Result<PullRequestRef | null>): Promise<void> {
-    await this.d.store.update(this.d.runId, (s) => {
+    const { runId } = this.d;
+    const error =
+      pub.ok || pub.error.code === 'PR_CREATE_FAILED'
+        ? undefined
+        : makeError('PR_CREATE_FAILED', pub.error.message, pub.error.component, pub.error.operation, {
+            runId,
+            taskId,
+            details: { ...pub.error.details, code: pub.error.code },
+          });
+    await this.d.store.update(runId, (s) => {
       const t = s.tasks[taskId];
       if (!t) return;
       if (!pub.ok) {
-        t.lastError = pub.error;
+        t.lastError = error ?? pub.error;
         return;
       }
       if (pub.value) t.pullRequest = pub.value;
       if (t.lastError?.code === 'PR_CREATE_FAILED') delete t.lastError; // set by an earlier failed attempt
     });
+    if (!pub.ok)
+      await this.d.bus.emit({
+        runId,
+        type: 'pr.failed',
+        taskId,
+        status: 'failed',
+        error: error ?? pub.error,
+        data: {},
+      });
   }
 
   /**

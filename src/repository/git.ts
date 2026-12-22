@@ -1,5 +1,6 @@
 import { execa } from 'execa';
 import type { CommandResult } from '../contracts/index.js';
+import { gitEnv } from '../core/secretEnv.js';
 
 export interface GitRunOptions {
   timeoutSec?: number;
@@ -25,7 +26,6 @@ export interface Git {
     branch: string,
     startPoint: string,
   ): Promise<GitCommandResult>;
-  worktreeRemove(cwd: string, worktreePath: string, force?: boolean): Promise<GitCommandResult>;
   resetHard(cwd: string, sha: string): Promise<GitCommandResult>;
   cleanFdx(cwd: string): Promise<GitCommandResult>;
   commit(cwd: string, message: string): Promise<GitCommandResult>;
@@ -47,8 +47,9 @@ export class ExecaGit implements Git {
       shell: false,
       reject: false,
       timeout: timeoutMs,
+      extendEnv: false,
       env: {
-        ...process.env,
+        ...gitEnv(args),
         GIT_TERMINAL_PROMPT: '0',
         GCM_INTERACTIVE: 'never', // no sign-in window of Git Credential Manager at night
       },
@@ -138,13 +139,6 @@ export class ExecaGit implements Git {
     startPoint: string,
   ): Promise<GitCommandResult> {
     return this.run(cwd, ['worktree', 'add', '-b', branch, worktreePath, startPoint]);
-  }
-
-  async worktreeRemove(cwd: string, worktreePath: string, force = false): Promise<GitCommandResult> {
-    const args = force
-      ? ['worktree', 'remove', '--force', worktreePath]
-      : ['worktree', 'remove', worktreePath];
-    return this.run(cwd, args);
   }
 
   async resetHard(cwd: string, sha: string): Promise<GitCommandResult> {

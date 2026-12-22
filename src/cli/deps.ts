@@ -18,6 +18,7 @@ export interface DoctorReport {
 }
 
 export interface SonarClientLike {
+  getSettings(keys: readonly string[]): Promise<Result<Record<string, string>>>;
   validateAuth(): Promise<Result<{ valid: boolean }>>;
   getProject(): Promise<Result<{ key: string; name: string; organization: string }>>;
   getQualityGate(q: {
