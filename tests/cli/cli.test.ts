@@ -105,6 +105,7 @@ function writeSampleRun(
     },
     plans: {},
     issues: {},
+    discoveries: {},
     lastCheckpointSeq: 1,
     updatedAt: '2026-12-22T01:35:00.000Z',
   };
