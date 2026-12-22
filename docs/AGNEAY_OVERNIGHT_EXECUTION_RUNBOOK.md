@@ -125,7 +125,7 @@ Two different claims must not be mixed up:
 | Claim | Supported by evidence? |
 | --- | --- |
 | NightGuard **uses** Tirion as its repair engine | Yes in code and tests. One real standalone Tirion repair exists. A repair driven by NightGuard does not exist yet |
-| NightGuard **was built** mainly with Tirion | **No.** On 2026-12-23, 7 of the 8 commits on all branches on GitHub carried a `Co-Authored-By: Claude` line; none credits Tirion. Several PR descriptions say "Generated with Claude Code" |
+| NightGuard **was built** mainly with Tirion | **No.** On 2026-12-23, 6 of the 7 commits on `main` carry a `Co-Authored-By: Claude` line; the seventh is the initial commit. The single commits of the merged pull requests look the same (63 of 70 in a clone that still had all branches). None credits Tirion. Several PR descriptions say "Generated with Claude Code" |
 
 `docs/evidence/F13/README.md` itself says that repair was run by a script and not by NightGuard. It must not be presented
 as proof that the application was built with Tirion.
