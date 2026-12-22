@@ -56,8 +56,12 @@ interface WorktreeRecord {
 export class WorkspaceManager {
   constructor(private readonly o: WorkspaceManagerOptions) {}
 
+  /**
+   * File modes are ignored: installing dependencies marks the `bin` files of a repository's own packages as
+   * executable, which is neither part of a repair nor a reason to reject one.
+   */
   private async g(args: string[], cwd = this.o.targetRepo): Promise<string> {
-    const r = await this.o.git.run(cwd, args);
+    const r = await this.o.git.run(cwd, ['-c', 'core.fileMode=false', ...args]);
     if (r.exitCode !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`);
     return r.stdout.trim();
   }

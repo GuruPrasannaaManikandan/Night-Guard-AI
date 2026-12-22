@@ -4,7 +4,7 @@
  * leftovers of earlier runs. Real git repositories, worktrees and processes; no network.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { BranchInfo } from '../../src/contracts/repository.js';
@@ -234,6 +234,23 @@ describe('WorkspaceManager over several runs', () => {
     expect(commit).not.toBe(t.sha);
     expect(await m.commit(ws, job, 'm', accepted)).toBe(commit); // again after a crash: same content, no new commit
   }, 30_000);
+
+  it.skipIf(process.platform === 'win32')(
+    'a file made executable by an install is not a change',
+    async () => {
+      const t = target({ 'a.ts': 'let x = 1;\n', 'cli.cjs': '#!/usr/bin/env node\n' });
+      const m = t.manager();
+      const job = task('mode', { state: 'accepted' });
+      const ws = await created(m, job, t.sha);
+      writeFileSync(join(ws.path, 'a.ts'), 'const x = 1;\n');
+      const accepted = await m.worktreeRevision(ws);
+      chmodSync(join(ws.path, 'cli.cjs'), 0o755);
+      expect(await m.worktreeRevision(ws)).toBe(accepted);
+      expect(await m.changedFiles(ws)).toEqual(['a.ts']);
+      await m.commit(ws, job, 'm', accepted);
+      expect(t.g('diff', '--name-only', t.sha, ws.branch)).toBe('a.ts');
+    },
+  );
 
   it('isolation holds when local main is behind origin/main, and fails when main moves', async () => {
     const t = target();
