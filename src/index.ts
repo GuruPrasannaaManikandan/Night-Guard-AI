@@ -5,3 +5,8 @@
  */
 export * from './contracts/index.js';
 export * from './orchestration/index.js';
+export * from './integrations/sonarqube/index.js';
+export * from './integrations/tirion/index.js';
+export * from './maintenance/index.js';
+export * from './repair/index.js';
+export * from './dependencies/index.js';
