@@ -24,6 +24,8 @@ import type {
   TirionInvocation,
 } from '../integrations/tirion/index.js';
 import type { ChangeDetector, Detection } from './ChangeDetector.js';
+import { FULL_PATTERN, fullScanBranch } from './fullScan.js';
+import type { FullScan } from './fullScan.js';
 import { stillOpen } from './issueResolution.js';
 import type { RepairService, TirionExecutionRecord } from './types.js';
 
@@ -33,7 +35,9 @@ export interface RepairServiceDeps {
   runId: RunId;
   store: Pick<StateStore, 'load' | 'listHistory' | 'writeArtifact'>;
   bus: Pick<EventBus, 'emit'>;
-  sonar: Pick<SonarClient, 'searchIssues'>;
+  sonar: Pick<SonarClient, 'searchIssues' | 'getBranchType'>;
+  /** Without it, a repair on a short-lived branch is `inconclusive`, never `yes`. */
+  fullScan?: FullScan;
   tirion: Pick<CliTirionAdapter, 'file' | 'parseResult' | 'mapExit'>;
   context: ContextProvider;
   prompts: PromptBuilder;
@@ -191,9 +195,9 @@ export class TirionRepairService implements RepairService {
     const component = (target?.raw as Partial<SonarIssue> | undefined)?.component;
     if (!target?.rule || !component) return say('inconclusive', 'the original issue is not stored');
 
-    const where = analysis.pullRequest
-      ? { pullRequest: analysis.pullRequest }
-      : { branch: analysis.branch ?? ws.branch };
+    const listed = await this.branchWithAllIssues(ws, analysis);
+    if (!listed.ok) return say('inconclusive', listed.why);
+    const where = { branch: listed.branch };
     const r = await this.d.sonar.searchIssues({
       ...where,
       rules: [target.rule],
@@ -209,6 +213,35 @@ export class TirionRepairService implements RepairService {
   }
 
   // ---------------------------------------------------------------- helpers
+  /**
+   * The absence of an issue proves something only where SonarQube lists all issues. Short-lived branches
+   * and pull requests list new issues only, and an unknown branch has "0 issues", so none of them do.
+   */
+  private async branchWithAllIssues(
+    ws: Workspace,
+    analysis: AnalysisResult,
+  ): Promise<{ ok: true; branch: string } | { ok: false; why: string }> {
+    const branch = analysis.branch ?? ws.branch;
+    if (!analysis.pullRequest) {
+      const type = await this.d.sonar.getBranchType(branch);
+      if (!type.ok) return { ok: false, why: `the branch type could not be read: ${type.error.code}` };
+      if (type.value === 'LONG') return { ok: true, branch };
+    }
+    if (!this.d.fullScan) {
+      return { ok: false, why: `SonarQube lists only new issues for ${branch}, and no full scan is set up` };
+    }
+    const name = fullScanBranch(branch);
+    const full = await this.d.fullScan(ws, name, analysis.revision);
+    if (full.status !== 'success') return { ok: false, why: `the full scan of ${name} is ${full.status}` };
+    const type = await this.d.sonar.getBranchType(name);
+    if (!type.ok) return { ok: false, why: `the branch type could not be read: ${type.error.code}` };
+    if (type.value === 'LONG') return { ok: true, branch: name };
+    return {
+      ok: false,
+      why: `${name} is not a long-lived branch in SonarQube; set the project's pattern to ${FULL_PATTERN}`,
+    };
+  }
+
   /** Supervisor status first: Tirion exits 143 both for its own time limit and for a cancelled run. */
   private judge(
     inv: TirionInvocation,

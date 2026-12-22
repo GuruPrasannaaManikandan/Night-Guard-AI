@@ -27,7 +27,13 @@ const FIXED = { write: { 'src/a.ts': 'export const a = 2;\n' } };
 
 async function run(
   script: object,
-  o: FakeOptions & { timeoutSec?: number; graceMs?: number; stop?: boolean; binary?: string } = {},
+  o: FakeOptions & {
+    timeoutSec?: number;
+    graceMs?: number;
+    stop?: boolean;
+    binary?: string;
+    noFullScan?: boolean;
+  } = {},
 ) {
   const repo = targetRepo({ 'src/a.ts': 'import x from "x";\nexport const a = 1;\n', 'src/b.ts': 'b\n' });
   const h = await harness();
@@ -46,14 +52,19 @@ async function run(
   };
   let open: SonarIssue[] = [issue];
   let complete = true;
+  let branches: Record<string, 'SHORT' | 'LONG'> = { 'nightguard/x': 'LONG' };
+  let scanStatus: AnalysisResult['status'] = 'success';
+  const scans: { branch: string; logDir: string }[] = [];
+  const searched: (string | undefined)[] = [];
   const sonar = {
-    searchIssues: async () => ({
-      ok: true,
-      value: {
-        issues: open,
-        meta: { total: open.length, fetched: open.length, complete, pages: 1, retrievedAt: '' },
-      },
-    }),
+    searchIssues: async (q: { branch?: string }) => {
+      searched.push(q.branch);
+      // As SonarQube does: only a long-lived branch lists issues that also exist on main.
+      const issues = q.branch && branches[q.branch] !== 'LONG' ? [] : open;
+      const meta = { total: issues.length, fetched: issues.length, complete, pages: 1, retrievedAt: '' };
+      return { ok: true, value: { issues, meta } };
+    },
+    getBranchType: async (name: string) => ({ ok: true, value: branches[name] }),
     getRule: async (key: string) => ({
       ok: true,
       value: { key, name: 'Unused import', mdDesc: 'Remove it.' },
@@ -91,6 +102,16 @@ async function run(
     bus: h.bus,
     redactor: REDACTOR,
     sonar,
+    ...(o.noFullScan
+      ? {}
+      : {
+          analysis: () => ({
+            analyse: async (_cwd: string, branch: string, revision: string, logDir: string) => {
+              scans.push({ branch, logDir });
+              return { analysis: { status: scanStatus, projectKey: 'p', branch, revision } };
+            },
+          }),
+        }),
     tirion: new CliTirionAdapter({
       binary: o.binary ?? process.execPath,
       prefixArgs: [FAKE],
@@ -201,6 +222,12 @@ async function run(
     record,
     calls: base.calls,
     setOpen: (i: SonarIssue[], c = true) => ((open = i), (complete = c)),
+    setBranches: (b: typeof branches, s: AnalysisResult['status'] = 'success') => (
+      (branches = b),
+      (scanStatus = s)
+    ),
+    scans,
+    searched,
     issue,
   };
 }
@@ -297,5 +324,47 @@ describe('tech-debt repair through the engine', () => {
     expect(await check('unavailable')).toMatchObject({ resolved: 'inconclusive' });
     r.setOpen([], false);
     expect(await check('success')).toMatchObject({ resolved: 'inconclusive' });
+    expect(r.scans).toEqual([]); // a long-lived branch needs no second scan
+  });
+
+  it('F14: a short-lived branch hides open issues, so the answer comes from a full scan', async () => {
+    const r = await run(FIXED);
+    const ws = { path: r.repo.root, branch: 'nightguard/x', baseSha: r.repo.baseSha, createdAt: '' };
+    const check = (more: Partial<AnalysisResult> = {}) =>
+      r.mine.repair.checkIssueResolved(r.plan, ws, {
+        status: 'success',
+        projectKey: 'p',
+        revision: 'rev',
+        ...more,
+      });
+    const full = 'nightguard-full/x';
+    r.setBranches({ 'nightguard/x': 'SHORT', [full]: 'LONG' });
+    expect(await check()).toMatchObject({ resolved: 'no' }); // was `yes` before the fix
+    expect(r.scans[0]?.branch).toBe(full);
+    expect(r.scans[0]?.logDir).toContain('sonar-full');
+    expect(r.searched.at(-1)).toBe(full);
+    expect(await check({ pullRequest: '7' })).toMatchObject({ resolved: 'no' });
+    r.setOpen([]);
+    expect(await check()).toMatchObject({ resolved: 'yes' });
+
+    r.setBranches({ 'nightguard/x': 'SHORT', [full]: 'LONG' }, 'failed');
+    expect(await check()).toMatchObject({ resolved: 'inconclusive' });
+    r.setBranches({ 'nightguard/x': 'SHORT', [full]: 'SHORT' }); // the pattern was not set in SonarQube
+    expect((await check()).evidence).toContain('nightguard-full/.*');
+    r.setBranches({}); // never analysed: SonarQube answers "0 issues", not an error
+    expect(await check()).toMatchObject({ resolved: 'inconclusive' });
+  });
+
+  it('F14: without a full scan a short-lived branch is inconclusive, never yes', async () => {
+    const r = await run(FIXED, { noFullScan: true });
+    r.setBranches({ 'nightguard/x': 'SHORT' });
+    r.setOpen([]);
+    const ws = { path: r.repo.root, branch: 'nightguard/x', baseSha: r.repo.baseSha, createdAt: '' };
+    const got = await r.mine.repair.checkIssueResolved(r.plan, ws, {
+      status: 'success',
+      projectKey: 'p',
+      revision: 'rev',
+    });
+    expect(got).toMatchObject({ resolved: 'inconclusive' });
   });
 });
