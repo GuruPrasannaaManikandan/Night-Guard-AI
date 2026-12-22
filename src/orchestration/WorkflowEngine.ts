@@ -17,7 +17,8 @@ import type { RecoveryRecord, RunState, StateStore } from '../contracts/persiste
 import type { RepairPlan } from '../contracts/maintenance.js';
 import type { Task, TaskState } from '../contracts/tasks.js';
 import { TASK_STATES } from '../contracts/tasks.js';
-import type { VerificationResult } from '../contracts/verification.js';
+import type { PullRequestRef, VerificationResult } from '../contracts/verification.js';
+import type { Workspace } from '../contracts/workspace.js';
 import { discoveryTaskIdOf, executionIdOf } from '../contracts/ids.js';
 import type { DiscoverInputs } from '../agents/tools.js';
 import { NightGuardFailure, fail, makeError, toNightGuardError } from '../core/errors.js';
@@ -35,12 +36,14 @@ import type {
 import type { AgentFailureHandler } from './AgentFailureHandler.js';
 import type { AgentStatusTracker } from './AgentStatusTracker.js';
 import type { HandoffManager, HandoffRecord } from './HandoffManager.js';
-import type { RecoveryService, TaskRegistry } from './ports.js';
+import type { RecoveryService, TaskRegistry, VerificationResultReader } from './ports.js';
 import type { TaskAssignment, TaskDispatcher } from './TaskDispatcher.js';
 
 const C = 'orchestration/WorkflowEngine';
 const TICK_MS = 5_000;
 const SHUTDOWN_GRACE_MS = 30_000;
+const ACTIVE_STATES: readonly TaskState[] = ['assigned', 'running', 'verifying'];
+const INTERRUPT_TRIES = 3;
 
 export interface EngineStages {
   discover: Pick<DiscoverStage, 'run'>;
@@ -62,6 +65,8 @@ export interface WorkflowEngineDeps {
   failures: AgentFailureHandler;
   registry: TaskRegistry;
   recovery?: RecoveryService;
+  /** Reads a persisted VerificationResult, to publish a task accepted before a crash (proposal C21). */
+  verificationResults?: VerificationResultReader;
   stages: EngineStages;
   discoverInputs: Omit<DiscoverInputs, 'discoveryTaskId' | 'maxAttempts' | 'baseSha' | 'repositoryId'>;
   now?: () => number;
@@ -145,10 +150,16 @@ export class WorkflowEngine {
     if (this.done) return this.done;
     this.session = session;
     this.done = (async () => {
-      if (!this.d.recovery)
-        throw new NightGuardFailure(makeError('RECOVERY_UNSAFE', 'no RecoveryService', C, 'resume'));
-      await this.d.recovery.apply(record); // Deeraj: reconciles interrupted tasks through the state machine
-      await this.continueRecoveredTasks(record);
+      try {
+        if (!this.d.recovery)
+          throw new NightGuardFailure(makeError('RECOVERY_UNSAFE', 'no RecoveryService', C, 'resume'));
+        await this.d.recovery.apply(record); // Deeraj: reconciles interrupted tasks through the state machine
+        await this.continueRecoveredTasks(record);
+      } catch (err) {
+        // A failed recovery ends the session like any other crash: never `recovering` / `running` afterwards.
+        const error = toNightGuardError(err, 'RECOVERY_UNSAFE', C, 'resume', { runId: this.d.runId });
+        return this.crashed(new NightGuardFailure(error));
+      }
       return this.run(true).catch((err) => this.crashed(err));
     })();
     return this.done;
@@ -163,7 +174,9 @@ export class WorkflowEngine {
    *                                        re-verify can't be read back without StateStore.readArtifact
    *                                        (proposal), so the stage restarts, which doc 03 §5 also uses
    *                                        when the patch can't be matched
-   *   accepted (reconcile_pr), terminal  → untouched (RecoveryService links the existing PR)
+   *   accepted without a PR              → published now (crash between `accepted` and the PR); apply has
+   *                                        already linked the PR if one exists, and PrService dedupes
+   *   other terminal states              → untouched
    *   interrupted / assigned / running   → left over by apply: awaiting_human_review (never guessed)
    */
   private async continueRecoveredTasks(record: RecoveryRecord): Promise<void> {
@@ -185,6 +198,8 @@ export class WorkflowEngine {
           await sm.transition(runId, t.taskId, 'awaiting_human_review', {
             reason: 'not_reconciled_by_recovery',
           });
+        } else if (t.state === 'accepted' && !t.pullRequest && !this.stopReason) {
+          await this.publishRecovered(t);
         }
       } catch (err) {
         await bus.emit({
@@ -200,6 +215,31 @@ export class WorkflowEngine {
         });
       }
     }
+  }
+
+  /** A task accepted before a crash whose PR was never created. A failure is recorded, never swallowed. */
+  private async publishRecovered(t: Task): Promise<void> {
+    const { runId, bus } = this.d;
+    const result = t.lastExecutionId
+      ? await this.d.verificationResults?.read(runId, t.lastExecutionId)
+      : undefined;
+    if (t.workspace && result?.decision === 'accepted' && result.taskId === t.taskId) {
+      return this.publish(t, t.workspace, result);
+    }
+    const why = !this.d.verificationResults
+      ? 'no VerificationResultReader is configured'
+      : !t.workspace
+        ? 'the task has no workspace'
+        : 'its accepted VerificationResult could not be read';
+    const error = makeError(
+      'PR_CREATE_FAILED',
+      `task was accepted before the crash but its PR cannot be created: ${why}`,
+      C,
+      'publishRecovered',
+      { runId, taskId: t.taskId },
+    );
+    await this.recordPublish(t.taskId, fail(error));
+    await bus.emit({ runId, type: 'pr.failed', taskId: t.taskId, status: 'failed', error, data: {} });
   }
 
   private async requeueRecovered(t: Task, keepAttempt: boolean): Promise<void> {
@@ -253,23 +293,61 @@ export class WorkflowEngine {
   }
 
   /**
-   * F77: a stage that ignores the abort signal past the shutdown grace must not leave its task
-   * `assigned` / `running` / `verifying` after the session ended: it is marked `interrupted`
-   * (recovery resumes it). Whatever that stage does later cannot advance the task (§9 has no edge out
-   * of `interrupted` without recovery), and its late exception is absorbed by recoverFromCrash.
+   * F77/F46: no task may stay `assigned` / `running` / `verifying` after the session ended. That covers a
+   * stage that ignored the abort past the shutdown grace, and a task whose own crash handling could not
+   * be persisted. Each is marked `interrupted` (recovery resumes it); a transient store error is retried.
+   * Whatever an abandoned stage does later cannot advance the task (§9 has no edge out of `interrupted`
+   * without recovery). Returns the tasks it found active, and whether each could be marked.
    */
-  private async interruptAbandoned(): Promise<void> {
+  private async interruptAbandoned(): Promise<{ taskId: TaskId; saved: boolean }[]> {
     const { runId, sm } = this.d;
-    for (const taskId of [...this.active.keys()]) {
-      try {
-        const t = await this.task(taskId);
-        if (t.state === 'assigned' || t.state === 'running' || t.state === 'verifying') {
-          await sm.transition(runId, taskId, 'interrupted', { reason: 'shutdown_grace_expired' });
+    const found: { taskId: TaskId; saved: boolean }[] = [];
+    const tasks = Object.values((await this.load()).tasks);
+    for (const { taskId } of tasks.filter((t) => ACTIVE_STATES.includes(t.state))) {
+      const reason = this.active.has(taskId) ? 'shutdown_grace_expired' : 'unfinished_at_end_of_run';
+      let saved = false;
+      for (let i = 0; i < INTERRUPT_TRIES && !saved; i++) {
+        if (i > 0) await sleep(50 * i);
+        try {
+          if (ACTIVE_STATES.includes((await this.task(taskId)).state))
+            await sm.transition(runId, taskId, 'interrupted', { reason });
+          saved = true;
+        } catch {
+          // retried; reported by unfinishedError() when it never succeeds
         }
-      } catch {
-        // best effort: finish() must still complete
+      }
+      found.push({ taskId, saved });
+    }
+    return found;
+  }
+
+  /**
+   * A run may only end `completed` when nothing was lost: tasks found still active, or `retry_pending` /
+   * `rejected` / `queued` with nothing left to move them, mean a stage or the store failed on the way.
+   * Work left over on purpose is fine: a time limit, the task budget, or an agent that is unavailable.
+   */
+  private async unfinishedError(
+    outcome: EngineOutcome,
+    abandoned: { taskId: TaskId; saved: boolean }[],
+  ): Promise<NightGuardError | null> {
+    const lost = new Set(abandoned.filter((a) => !a.saved).map((a) => a.taskId));
+    if (outcome.state === 'completed' && outcome.reason === 'idle') {
+      for (const a of abandoned) lost.add(a.taskId);
+      const queuedOnPurpose =
+        this.startedIds.size >= this.d.limits.maxTasksPerRun || this.waitingForAgent.size > 0;
+      for (const t of Object.values((await this.load()).tasks)) {
+        if (t.state === 'retry_pending' || t.state === 'rejected') lost.add(t.taskId);
+        if (t.state === 'queued' && !queuedOnPurpose) lost.add(t.taskId);
       }
     }
+    if (lost.size === 0) return null;
+    return makeError(
+      'AGENT_RUN_FAILED',
+      `run ended with ${lost.size} unfinished task(s): ${[...lost].join(', ')}`,
+      C,
+      'finish',
+      { runId: this.d.runId, details: { taskIds: [...lost] } },
+    );
   }
 
   /** Stop launching, cancel running work (it ends `interrupted`), then finish. Idempotent. */
@@ -285,7 +363,9 @@ export class WorkflowEngine {
   // ------------------------------------------------------------------ main loop
   private async run(resuming: boolean): Promise<EngineOutcome> {
     const { runId, limits } = this.d;
-    const deadline = Date.parse(this.session.startedAt) + limits.maxDurationMinutes * 60_000;
+    // F78: measured from when this engine starts working, not from session.startedAt: a resumed run and a
+    // run that waited for --start-at both get the full window (proposal C20).
+    const deadline = this.now() + limits.maxDurationMinutes * 60_000;
     await this.setSessionState('running');
     await this.d.store.update(runId, (s) => {
       if (!s.workflows.some((w) => w.kind === 'tech_debt')) {
@@ -778,24 +858,37 @@ export class WorkflowEngine {
     task = await sm.transition(runId, taskId, 'accepted', { verification: result, executionId: verifyExec });
     // ---- publish (task is accepted: PrService guard, doc 03 §2). A PR failure never un-accepts the repair;
     // it is recorded on the task (PrService emits pr.failed) and reconciled by recovery (`reconcile_pr`).
+    await this.publish(task, workspace, result);
+    return this.finished(taskId, 'publish', 'accepted');
+  }
+
+  private async publish(task: Task, workspace: Workspace, verification: VerificationResult): Promise<void> {
+    const { taskId } = task;
     const pub = await this.runStage('publish', taskId, () =>
       this.d.stages.publish.run(
         {
           task,
           workspace,
-          verification: result,
+          verification,
           commitMessage: `fix(nightguard): ${task.title} [${task.issueId}]`,
         },
         this.ctx(taskId, task.attempt, executionIdOf(taskId, task.attempt, 'publish')),
       ),
     );
-    await store.update(runId, (s) => {
+    await this.recordPublish(taskId, pub);
+  }
+
+  private async recordPublish(taskId: TaskId, pub: Result<PullRequestRef>): Promise<void> {
+    await this.d.store.update(this.d.runId, (s) => {
       const t = s.tasks[taskId];
       if (!t) return;
-      if (pub.ok) t.pullRequest = pub.value;
-      else t.lastError = pub.error;
+      if (!pub.ok) {
+        t.lastError = pub.error;
+        return;
+      }
+      t.pullRequest = pub.value;
+      if (t.lastError?.code === 'PR_CREATE_FAILED') delete t.lastError; // set by an earlier failed attempt
     });
-    return this.finished(taskId, 'publish', 'accepted');
   }
 
   /**
@@ -958,8 +1051,12 @@ export class WorkflowEngine {
   private scheduleRequeue(taskId: TaskId, delayMs: number): void {
     const t = setTimeout(
       () => {
-        this.retryTimers.delete(taskId);
-        if (this.stopReason) return; // stays retry_pending; recovery resumes it
+        // The entry stays until the requeue is persisted: the loop treats "no active task and no retry
+        // timer" as idle, and would end the run while this task is still `retry_pending`.
+        const settled = () => {
+          if (this.retryTimers.get(taskId) === t) this.retryTimers.delete(taskId);
+        };
+        if (this.stopReason) return settled(); // stays retry_pending; recovery resumes it
         void this.d.sm
           .transition(this.d.runId, taskId, 'queued', {})
           .catch(async (err) => {
@@ -971,7 +1068,10 @@ export class WorkflowEngine {
               .transition(this.d.runId, taskId, 'failed', { reason: 'retries_exhausted', error })
               .catch(() => undefined);
           })
-          .finally(() => this.wake());
+          .finally(() => {
+            settled();
+            this.wake();
+          });
       },
       Math.max(0, delayMs),
     );
@@ -979,8 +1079,9 @@ export class WorkflowEngine {
   }
 
   // ------------------------------------------------------------------ finish
-  private async finish(outcome: EngineOutcome): Promise<EngineOutcome> {
+  private async finish(requested: EngineOutcome): Promise<EngineOutcome> {
     const { runId, store, bus } = this.d;
+    let outcome = requested;
     for (const t of this.retryTimers.values()) clearTimeout(t);
     this.retryTimers.clear();
     if (this.active.size > 0) {
@@ -989,7 +1090,12 @@ export class WorkflowEngine {
         Promise.allSettled([...this.active.values()]),
         sleep(this.d.shutdownGraceMs ?? SHUTDOWN_GRACE_MS),
       ]);
-      await this.interruptAbandoned();
+    }
+    const unfinished = await this.unfinishedError(outcome, await this.interruptAbandoned());
+    if (unfinished) {
+      this.crashError ??= unfinished; // a crash that is already known is the better explanation
+      if (outcome.state !== 'failed')
+        outcome = { state: 'failed', reason: `unfinished_tasks: ${unfinished.message}` };
     }
     // Reporter runs at the end of every run, including on stop (doc 01 §3.5). It is non-fatal.
     const reportExec = executionIdOf(discoveryTaskIdOf(runId, Math.max(1, this.cycle)), 1, 'report');
@@ -1044,6 +1150,7 @@ export class WorkflowEngine {
         runId,
         type: 'session.completed',
         status: outcome.state === 'completed' ? 'succeeded' : 'failed',
+        ...(outcome.state === 'failed' && this.crashErr ? { error: this.crashErr } : {}),
         data: {
           summary: {
             state: outcome.state,

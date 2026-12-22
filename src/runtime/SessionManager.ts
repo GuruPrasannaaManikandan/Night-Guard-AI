@@ -82,7 +82,7 @@ export class SessionManager {
       baseSha: input.baseSha,
       options: input.options,
       configHash: input.configHash,
-      host: { hostname: hostname(), pid: this.pid(), platform: process.platform, node: process.version },
+      host: this.host(),
     };
     try {
       await this.deps.store.createRun(session);
@@ -107,6 +107,21 @@ export class SessionManager {
       },
     });
     return ok(session);
+  }
+
+  /** Takes the repository lock for an existing run (resume). RUN_LOCKED if any run is active for it. */
+  lockForResume(repositoryId: string, runId: RunId): Promise<Result<void>> {
+    return this.acquire(repositoryId, runId, (this.deps.now ?? (() => new Date()))());
+  }
+
+  /** An existing run continues in this process: `recovering` until the engine sets `running` (doc 03 §5). */
+  async markRecovering(runId: RunId): Promise<MaintenanceSession> {
+    const s = await this.deps.store.update(runId, (st) => {
+      st.session.state = 'recovering';
+      delete st.session.endedAt;
+      st.session.host = this.host();
+    });
+    return s.session;
   }
 
   /** Session could not start (e.g. OMEGA_INIT_FAILED): never `running`. Releases the lock. */
@@ -264,6 +279,10 @@ export class SessionManager {
 
   private alive(pid: number): boolean {
     return (this.deps.pidAlive ?? isPidAlive)(pid);
+  }
+
+  private host(): MaintenanceSession['host'] {
+    return { hostname: hostname(), pid: this.pid(), platform: process.platform, node: process.version };
   }
 
   private pid(): number {

@@ -13,34 +13,35 @@
  *
  * Exit codes follow doc 04 §4.1 (the CLI may override them). The session never stays `starting` or
  * `running` when this function returns; every path is covered by tests/orchestration/runSession.test.ts.
- * Resume (`nightguard resume`) stays a separate CLI path that calls `WorkflowEngine.resume` after
- * Deeraj's RecoveryService.plan; see OMEGA_INTEGRATION_NOTES I14 and proposal C14.
+ *
+ * resumeSession — the same for `nightguard resume` (proposals C14, C22): lock → RecoveryService.plan →
+ * `recovering` → prepareRun → heartbeat → WorkflowEngine.resume, with the same shutdown handling and
+ * cleanup. The CLI calls neither `plan` nor `apply` itself, except `plan` for `resume --dry-run`.
  */
 import type { NightGuardError, RunId } from '../contracts/common.js';
 import type { EventBus } from '../contracts/events.js';
-import type { StateStore } from '../contracts/persistence.js';
-import { toNightGuardError } from '../core/errors.js';
+import type { MaintenanceSession } from '../contracts/orchestration.js';
+import type { RecoveryRecord, StateStore } from '../contracts/persistence.js';
+import { makeError, toNightGuardError } from '../core/errors.js';
 import { Heartbeat, HEARTBEAT_INTERVAL_MS } from '../runtime/Heartbeat.js';
 import { Scheduler } from '../runtime/Scheduler.js';
 import { SessionManager } from '../runtime/SessionManager.js';
 import type { CreateSessionInput } from '../runtime/SessionManager.js';
-import { ShutdownController, stopFilePath } from '../runtime/ShutdownController.js';
+import { ShutdownController, clearStopFile, stopFilePath } from '../runtime/ShutdownController.js';
 import { prepareRun } from './composition.js';
 import type { PrepareRunInput, PreparedRun } from './composition.js';
-import type { EngineOutcome } from './WorkflowEngine.js';
+import type { EngineOutcome, WorkflowEngine } from './WorkflowEngine.js';
 
 const C = 'orchestration/runSession';
 
-export interface RunSessionInput {
-  session: CreateSessionInput;
+/** What a new run and a resumed run both need. */
+interface SessionRuntimeInput {
   store: StateStore;
   bus: EventBus;
   /** <repo>/.nightguard/locks */
   locksDir: string;
   /** <repo>/.nightguard/runs (STOP file location) */
   runsDir: string;
-  /** Parsed `--start-at` (Scheduler.parseStartAt, CONFIG_INVALID handled by the CLI before this call). */
-  startAt?: Date;
   prepare: Omit<PrepareRunInput, 'runId' | 'bus'>;
   heartbeatIntervalMs?: number;
   stopPollMs?: number;
@@ -51,6 +52,20 @@ export interface RunSessionInput {
   prepareRun?: (input: PrepareRunInput) => ReturnType<typeof prepareRun>;
   /** Called once the engine exists (the CLI prints the runId / pid here). */
   onStarted?: (runId: RunId) => void;
+}
+
+export interface RunSessionInput extends SessionRuntimeInput {
+  session: CreateSessionInput;
+  /** Parsed `--start-at` (Scheduler.parseStartAt, CONFIG_INVALID handled by the CLI before this call). */
+  startAt?: Date;
+}
+
+export interface ResumeSessionInput extends SessionRuntimeInput {
+  runId: RunId;
+  /** Of the connected repository: the lock is taken before the (possibly corrupt) state is trusted. */
+  repositoryId: string;
+  /** The recovery plan, before it is applied (the CLI prints it). */
+  onPlanned?: (record: RecoveryRecord) => void;
 }
 
 export type RunSessionOutcome =
@@ -74,7 +89,93 @@ export async function runSession(input: RunSessionInput): Promise<RunSessionOutc
   const created = await sessions.create(input.session);
   if (!created.ok)
     return { state: 'failed_to_start', error: created.error, exitCode: exitCodeFor(created.error) };
-  const session = created.value;
+  return drive(input, sessions, created.value, {
+    ...(input.startAt ? { startAt: input.startAt } : {}),
+    launch: (engine, session) => engine.start(session),
+    initFailed: (session, error) => sessions.failToStart(session, error),
+    exitCode: () => 1,
+  });
+}
+
+export async function resumeSession(input: ResumeSessionInput): Promise<RunSessionOutcome> {
+  const { store, bus, runId, repositoryId } = input;
+  const refused = (error: NightGuardError): RunSessionOutcome => ({
+    state: 'failed_to_start',
+    runId,
+    error,
+    exitCode: exitCodeFor(error),
+  });
+  const unsafe = (message: string) => makeError('RECOVERY_UNSAFE', message, C, 'resumeSession', { runId });
+  const recovery = input.prepare.services.recovery;
+  if (!recovery) return refused(unsafe('no RecoveryService is configured'));
+
+  const sessions = new SessionManager({ store, bus, locksDir: input.locksDir });
+  const locked = await sessions.lockForResume(repositoryId, runId);
+  if (!locked.ok) return refused(locked.error);
+  let session: MaintenanceSession;
+  let record: RecoveryRecord;
+  try {
+    // Until the plan succeeds the persisted run is left exactly as it was found.
+    const found = await store.load(runId);
+    const problem = found.ok
+      ? found.value.session.repositoryId === repositoryId
+        ? null
+        : unsafe(`run ${runId} belongs to repository ${found.value.session.repositoryId}`)
+      : found.error.code === 'STATE_CORRUPT'
+        ? null // plan() may rebuild it from a checkpoint
+        : found.error;
+    const planned = problem ? null : await recovery.plan(runId);
+    const refusal =
+      problem ??
+      (planned && !planned.ok ? planned.error : null) ??
+      (planned?.ok && planned.value.outcome === 'failed' ? unsafe('the recovery plan failed') : null);
+    if (refusal || !planned?.ok) {
+      await sessions.release(repositoryId, runId);
+      return refused(refusal ?? unsafe('no recovery plan'));
+    }
+    record = planned.value;
+    input.onPlanned?.(record);
+    await clearStopFile(input.runsDir, runId);
+    session = await sessions.markRecovering(runId);
+  } catch (err) {
+    await sessions.release(repositoryId, runId);
+    return refused(toNightGuardError(err, 'RECOVERY_UNSAFE', C, 'resumeSession', { runId }));
+  }
+  return drive(input, sessions, session, {
+    launch: (engine, s) => engine.resume(s, record),
+    // Nothing was applied yet: the run stays resumable instead of becoming `failed_to_start`.
+    initFailed: async (_session, error) => {
+      await store.update(runId, (s) => {
+        s.session.state = 'interrupted';
+      });
+      await bus.emit({
+        runId,
+        type: 'session.failed_to_start',
+        status: 'failed',
+        error,
+        data: { error: { code: error.code } },
+      });
+    },
+    exitCode: exitCodeFor,
+  });
+}
+
+interface DriveMode {
+  startAt?: Date;
+  launch(engine: WorkflowEngine, session: MaintenanceSession): Promise<EngineOutcome>;
+  initFailed(session: MaintenanceSession, error: NightGuardError): Promise<void>;
+  /** Exit code of a run that ended `failed` with a known error. */
+  exitCode(error: NightGuardError): number;
+}
+
+/** Runs a session whose lock is already held, until it ends; always cleans up. */
+async function drive(
+  input: SessionRuntimeInput,
+  sessions: SessionManager,
+  session: MaintenanceSession,
+  mode: DriveMode,
+): Promise<RunSessionOutcome> {
+  const { store, bus } = input;
   const runId = session.runId;
 
   // Stop requests are honoured from here on: before the engine exists they abort the wait/init.
@@ -101,9 +202,9 @@ export async function runSession(input: RunSessionInput): Promise<RunSessionOutc
   let heartbeat: Heartbeat | null = null;
   let prepared: PreparedRun | null = null;
   try {
-    if (input.startAt) {
+    if (mode.startAt) {
       try {
-        await new Scheduler({ bus }).waitUntil(runId, input.startAt, early.signal);
+        await new Scheduler({ bus }).waitUntil(runId, mode.startAt, early.signal);
       } catch {
         return await stoppedBeforeStart(runId, stopReason ?? 'stop_requested');
       }
@@ -112,7 +213,7 @@ export async function runSession(input: RunSessionInput): Promise<RunSessionOutc
 
     const prep = await (input.prepareRun ?? prepareRun)({ ...input.prepare, runId, bus });
     if (!prep.ok) {
-      await sessions.failToStart(session, prep.error);
+      await mode.initFailed(session, prep.error);
       return { state: 'failed_to_start', runId, error: prep.error, exitCode: exitCodeFor(prep.error) };
     }
     prepared = prep.value;
@@ -127,12 +228,12 @@ export async function runSession(input: RunSessionInput): Promise<RunSessionOutc
     target = engine;
     if (stopReason) void engine.requestStop(stopReason); // stop arrived during init
     input.onStarted?.(runId);
-    const out = await engine.start(session);
+    const out = await mode.launch(engine, session);
     const error = engine.crashError ?? undefined;
     return {
       ...out,
       runId,
-      exitCode: out.state === 'failed' ? 1 : 0,
+      exitCode: out.state !== 'failed' ? 0 : error ? mode.exitCode(error) : 1,
       ...(error ? { error } : {}),
     };
   } catch (err) {
@@ -141,7 +242,7 @@ export async function runSession(input: RunSessionInput): Promise<RunSessionOutc
     await store
       .update(runId, (s) => {
         if (s.session.state === 'starting') s.session.state = 'failed_to_start';
-        else if (s.session.state === 'running' || s.session.state === 'stopping') s.session.state = 'failed';
+        else if (['running', 'stopping', 'recovering'].includes(s.session.state)) s.session.state = 'failed';
         s.session.endedAt = new Date().toISOString();
       })
       .catch(() => undefined);

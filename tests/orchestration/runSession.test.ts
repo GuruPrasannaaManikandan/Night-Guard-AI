@@ -9,15 +9,19 @@ import { existsSync, mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { discoveryTaskIdOf } from '../../src/contracts/ids.js';
+import type { RecoveryRecord } from '../../src/contracts/persistence.js';
 import { makeError } from '../../src/core/errors.js';
 import { DefaultEventBus } from '../../src/orchestration/EventBus.js';
 import { prepareRun } from '../../src/orchestration/composition.js';
-import { exitCodeFor, runSession } from '../../src/orchestration/runSession.js';
-import type { RunSessionInput } from '../../src/orchestration/runSession.js';
+import { exitCodeFor, resumeSession, runSession } from '../../src/orchestration/runSession.js';
+import type { ResumeSessionInput, RunSessionInput } from '../../src/orchestration/runSession.js';
+import type { RecoveryService } from '../../src/orchestration/ports.js';
+import { SessionManager } from '../../src/runtime/SessionManager.js';
 import { resolveLimits } from '../../src/runtime/limits.js';
 import { writeStopFile } from '../../src/runtime/ShutdownController.js';
 import { MemoryStateStore } from '../fakes/MemoryStateStore.js';
-import { REDACTOR, session as fixtureSession } from '../fakes/fixtures.js';
+import { REDACTOR, RUN_ID, session as fixtureSession, task } from '../fakes/fixtures.js';
 import { nightguardModel } from '../fakes/omegaModels.js';
 import { fakeServices, issue } from '../fakes/services.js';
 import type { FakeOptions } from '../fakes/services.js';
@@ -202,5 +206,146 @@ describe('runSession lifecycle', () => {
       e('OMEGA_INIT_FAILED'),
       e('AGENT_RUN_FAILED'),
     ]).toEqual([6, 4, 2, 5, 3, 1]);
+  });
+});
+
+describe('resumeSession lifecycle (nightguard resume)', () => {
+  const record: RecoveryRecord = {
+    runId: RUN_ID,
+    recoveredAt: new Date().toISOString(),
+    fromCheckpointSeq: 1,
+    completed: [],
+    toResume: [],
+    needsHuman: [],
+    outcome: 'recovered',
+  };
+
+  /** A run another process left behind: one queued, planned task; session `running`, 10 h old. */
+  async function crashed(o: Parameters<typeof setup>[0] = {}, recovery: Partial<RecoveryService> = {}) {
+    const s = setup(o);
+    const t = task('A', { planId: 'p-A' });
+    await s.store.createRun({
+      ...fixtureSession(),
+      state: 'running',
+      startedAt: new Date(Date.now() - 10 * 3_600_000).toISOString(),
+    });
+    const planned = s.services.planner.plan({
+      runId: RUN_ID,
+      repositoryId: REPO,
+      baseSha: 'b'.repeat(40),
+      discoveryTaskId: discoveryTaskIdOf(RUN_ID, 1),
+      issue: issue('A'),
+      risk: s.services.risk.assess(issue('A'), {} as never),
+      prioritised: { issueId: 'sonar:A', score: 1, rank: 1, rationale: '', queue: 'executable' },
+      scan: {} as never,
+      maxAttempts: 2,
+    });
+    if (!planned.ok) throw new Error('plan');
+    await s.store.update(RUN_ID, (st) => {
+      st.tasks[t.taskId] = { ...t, planId: planned.value.plan.planId };
+      st.plans[planned.value.plan.planId] = planned.value.plan;
+      st.discoveries[discoveryTaskIdOf(RUN_ID, 1)] = {
+        discoveryTaskId: discoveryTaskIdOf(RUN_ID, 1),
+        runId: RUN_ID,
+        cycle: 1,
+        state: 'completed',
+        startedAt: st.session.startedAt,
+        createdTaskIds: [t.taskId],
+        linkedTaskIds: [],
+      };
+    });
+    const seen: string[] = [];
+    const sessionState = () => s.store.states.get(RUN_ID)?.session.state;
+    const service: RecoveryService = {
+      plan: async () => {
+        seen.push(`plan:${sessionState()}`);
+        return { ok: true, value: record };
+      },
+      apply: async () => void seen.push(`apply:${sessionState()}`),
+      ...recovery,
+    };
+    const { session: _new, ...rest } = s.input;
+    const input: ResumeSessionInput = {
+      ...rest,
+      runId: RUN_ID,
+      repositoryId: REPO,
+      prepare: { ...s.input.prepare, services: { ...s.services, recovery: service } },
+    };
+    return { ...s, input, seen, sessionState, taskId: t.taskId };
+  }
+  const locks = (dir: string) => (existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.lock')) : []);
+
+  it('plan → recovering → apply → running → completed; heartbeat, lock and handlers like a new run', async () => {
+    const s = await crashed();
+    await writeStopFile(s.input.runsDir, RUN_ID); // how the previous process was stopped
+    let lockedDuringPlan = false;
+    const out = await resumeSession({
+      ...s.input,
+      onPlanned: () => (lockedDuringPlan = locks(s.input.locksDir).length === 1),
+    });
+    expect(out).toMatchObject({ state: 'completed', reason: 'idle', runId: RUN_ID, exitCode: 0 });
+    expect(s.seen).toEqual(['plan:running', 'apply:recovering']);
+    expect(lockedDuringPlan).toBe(true);
+    expect(s.store.states.get(RUN_ID)?.tasks[s.taskId]?.state).toBe('accepted');
+    expect([...s.store.artifacts.keys()].some((k) => k.endsWith('heartbeat.json'))).toBe(true);
+    expect(locks(s.input.locksDir)).toEqual([]);
+    expect(listeners(s.proc)).toBe(0);
+  });
+
+  it('SIGTERM during a resumed repair ⇒ task interrupted, session stopped, lock released', async () => {
+    const s = await crashed({ tirionScript: 'setTimeout(()=>{},5000)' });
+    const done = resumeSession(s.input);
+    for (let i = 0; i < 100 && !s.store.eventsOf('task.started').length; i++)
+      await new Promise((r) => setTimeout(r, 30));
+    s.proc.emit('SIGTERM');
+    expect(await done).toMatchObject({ state: 'stopped', exitCode: 0 });
+    expect(s.store.states.get(RUN_ID)?.tasks[s.taskId]?.state).toBe('interrupted');
+    expect(locks(s.input.locksDir)).toEqual([]);
+  });
+
+  it('refusals leave the persisted run untouched: locked 6, unknown run 4, wrong repository 5, unsafe plan 5', async () => {
+    const a = await crashed();
+    const holder = new SessionManager({ store: a.store, bus: a.bus, locksDir: a.input.locksDir });
+    expect((await holder.lockForResume(REPO, 'ng-20261222-000000-ffffff')).ok).toBe(true);
+    const before = JSON.stringify(a.store.states.get(RUN_ID));
+    expect(await resumeSession(a.input)).toMatchObject({ exitCode: 6, error: { code: 'RUN_LOCKED' } });
+    expect(locks(a.input.locksDir)).toHaveLength(1); // the other run keeps its lock
+    await holder.release(REPO, 'ng-20261222-000000-ffffff');
+
+    const unknown = await resumeSession({ ...a.input, runId: 'ng-20261222-000000-eeeeee' });
+    expect(unknown).toMatchObject({ exitCode: 4, error: { code: 'RUN_NOT_FOUND' } });
+    const wrong = await resumeSession({ ...a.input, repositoryId: 'fedcba654321' });
+    expect(wrong).toMatchObject({ exitCode: 5, error: { code: 'RECOVERY_UNSAFE' } });
+    expect(a.seen).toEqual([]);
+    expect(JSON.stringify(a.store.states.get(RUN_ID))).toBe(before);
+
+    const b = await crashed(
+      {},
+      { plan: async () => ({ ok: false, error: makeError('RECOVERY_UNSAFE', 'no checkpoint', 't', 'p') }) },
+    );
+    expect(await resumeSession(b.input)).toMatchObject({ state: 'failed_to_start', exitCode: 5 });
+    expect(b.sessionState()).toBe('running');
+    expect([...locks(a.input.locksDir), ...locks(b.input.locksDir)]).toEqual([]);
+  });
+
+  it('apply fails ⇒ session failed, exit 5; Omega init fails ⇒ exit 3 and the run stays resumable', async () => {
+    const a = await crashed(
+      {},
+      {
+        apply: async () => {
+          throw new Error('git reset failed');
+        },
+      },
+    );
+    expect(await resumeSession(a.input)).toMatchObject({
+      state: 'failed',
+      exitCode: 5,
+      error: { code: 'RECOVERY_UNSAFE' },
+    });
+    expect(a.sessionState()).toBe('failed');
+    const b = await crashed({ model: '', providers: [] });
+    expect(await resumeSession(b.input)).toMatchObject({ state: 'failed_to_start', exitCode: 3 });
+    expect(b.sessionState()).toBe('interrupted');
+    expect([...locks(a.input.locksDir), ...locks(b.input.locksDir)]).toEqual([]);
   });
 });
