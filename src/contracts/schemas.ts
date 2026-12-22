@@ -175,4 +175,14 @@ export const EventDataSchemas: Partial<Record<EventType, z.ZodType>> = {
   'discovery.started': z.looseObject({ cycle: z.number().int() }),
   'discovery.completed': z.looseObject({ cycle: z.number().int(), state: z.string() }),
   'limit.exceeded': z.looseObject({ limit: z.string(), value: z.unknown() }),
+  // Chetan (doc 02)
+  'sonar.issues_retrieved': z.looseObject({ total: z.number(), fetched: z.number(), complete: z.boolean() }),
+  'plan.created': z.looseObject({ planId: z.string(), risk: z.looseObject({ level: z.string() }) }),
+  'tirion.started': z.looseObject({ executionId: z.string() }),
+  'tirion.finished': z.looseObject({
+    executionId: z.string(),
+    exitCode: z.number().nullable(),
+    classification: z.string().nullable(),
+    changedFiles: z.array(z.string()),
+  }),
 };
