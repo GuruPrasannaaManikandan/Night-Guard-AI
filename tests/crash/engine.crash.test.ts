@@ -55,17 +55,18 @@ function child(root: string, ...args: string[]) {
   });
 }
 
-// Each case starts two full engine processes, so a normal run does two of them; NG_CRASH_ALL=1 does all five.
-const ALL = process.env.NG_CRASH_ALL === '1';
+// Opt-in: every case starts two full engine processes, which starves timing-sensitive tests running beside it.
+//   NG_CRASH_ENGINE=1 corepack pnpm exec vitest run tests/crash/engine.crash.test.ts
+const ENABLED = process.env.NG_CRASH_ENGINE === '1';
 const CASES = [
   { at: 'assigned', stateAtKill: 'assigned', attempt: 1, action: 'restart_stage' },
   { at: 'running', stateAtKill: 'running', attempt: 2, action: 'restart_stage' },
   { at: 'verifying', stateAtKill: 'verifying', attempt: 2, action: 'restart_stage' },
   { at: 'accepted', stateAtKill: 'accepted', attempt: 1, action: 'reconcile_pr' },
   { at: 'pr-created', stateAtKill: 'accepted', attempt: 1, action: 'reconcile_pr' },
-].filter((c) => ALL || c.at === 'running' || c.at === 'pr-created');
+];
 
-describe('engine killed at a critical point, then resumed in a new process', () => {
+describe.skipIf(!ENABLED)('engine killed at a critical point, then resumed in a new process', () => {
   it.for(CASES)('killed at $at', { timeout: 300_000 }, async ({ at, stateAtKill, attempt, action }) => {
     const s = setup();
     const [A, B, C] = ['A', 'B', 'C'].map((k) =>

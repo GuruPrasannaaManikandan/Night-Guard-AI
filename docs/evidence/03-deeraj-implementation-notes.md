@@ -46,8 +46,8 @@ Nothing is marked `verified`: §20 needs the live Sonar run, a live PR and the p
 1. **Re-verify only after a crash.** The engine has no path to rerun just verification for a task left in
    `verifying`. Until it does, recovery falls back to `restart_stage` (reset the worktree and requeue) and logs
    `recovery.state_reconciled` with `fallback`. `RecoveryDeps.rerunVerification` is the hook to wire when ready.
-2. **Accepted but no PR after a crash: solved on my side.** `src/recovery/publishAccepted.ts` finishes commit, push
-   and PR. Wire it as `RecoveryDeps.publishAccepted: publishAccepted({ store, workspaces, prs })`.
+2. **Accepted but no PR after a crash: solved by the engine** (C21 b). `WorkflowEngine` publishes it through
+   `VerificationResultReader`, so `RecoveryDeps.publishAccepted` stays unwired.
 3. **VerificationResults are persisted as artifacts** (`verification/<executionId>/result.json`), not in
    `RunState`. PrService's guard and recovery read them from there. No contract change was needed.
 4. **Flaky test in your suite:** `tests/orchestration/engine.test.ts` expects `peakConcurrency` to be 2. It
@@ -86,9 +86,9 @@ Nothing is marked `verified`: §20 needs the live Sonar run, a live PR and the p
 
 ## 2026-12-22: tested against the real engine
 
-Merged `feature/prasannaa-omega-orchestration` at `46df38f` (no conflicts). `tests/crash/engine.crash.test.ts` runs
+Merged `feature/prasannaa-omega-orchestration` at `4a30f09` (no conflicts). `tests/crash/engine.crash.test.ts` runs
 the real `WorkflowEngine` / `runSession` in its own process with all my real modules and a real git repository
-and push. The process SIGKILLs itself, and a new process runs `RecoveryService.plan` and `WorkflowEngine.resume`.
+and push. The process SIGKILLs itself, and a new process runs `resumeSession`, with the engine publishing (C21 b) and `publishAccepted` unwired.
 Stand-ins: SonarQube, Tirion (a script that edits the file) and GitHub (a file that survives the crash).
 
 | Killed when task B is | Action | Attempt after | Result |
@@ -100,13 +100,15 @@ Stand-ins: SonarQube, Tirion (a script that edits the file) and GitHub (a file t
 | `accepted`, PR created but not saved | `reconcile_pr` (link) | 1 | same PR linked, no duplicate |
 
 Every case also checks: task A is not re-executed, there is exactly one PR, one pushed branch and one commit per
-task, `main` is unchanged, and event `seq` has no gap or repeat. A normal run does two cases; `NG_CRASH_ALL=1`
-does all five.
+task, `main` is unchanged, and event `seq` has no gap or repeat. The test is opt-in (`NG_CRASH_ENGINE=1`): it starts
+two full engine processes per case, and running it beside the suite made timing-sensitive tests time out.
 
 Bugs this found, now fixed:
 
 1. The pipeline stored the result under the repair execution id, but the engine sets `task.lastExecutionId` to the
-   verify id. `PrService` would have refused every accepted task.
+   verify id. `PrService` would have refused every accepted task (C21 a). The pipeline now stores it under
+   `executionIdOf(taskId, attempt, 'verify')`, which gives the same id whether the engine passes the repair id
+   (today) or the verify id (the C21 proposal), so it works before and after that change.
 2. `FileStateStore.load()` did not take the run's lock: an update could be lost, an event `seq` could repeat, and on
    Windows the engine crashed with `EPERM` while replacing `state.json`.
 3. On Windows, any other process holding `state.json` open (such as `nightguard status`) failed the write. The

@@ -11,20 +11,21 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
+import type { RunId } from '../../src/contracts/common.js';
 import type { EventInput } from '../../src/contracts/events.js';
-import type { PullRequestRecord } from '../../src/contracts/verification.js';
+import type { RecoveryRecord } from '../../src/contracts/persistence.js';
+import type { PullRequestRecord, VerificationResult } from '../../src/contracts/verification.js';
 import { TaskStateMachine } from '../../src/core/tasks/TaskStateMachine.js';
-import { prepareRun } from '../../src/orchestration/composition.js';
 import { DefaultEventBus } from '../../src/orchestration/EventBus.js';
-import { runSession } from '../../src/orchestration/runSession.js';
+import { resumeSession, runSession } from '../../src/orchestration/runSession.js';
 import { FileStateStore } from '../../src/persistence/FileStateStore.js';
 import { FileIdempotencyLedger } from '../../src/persistence/IdempotencyLedger.js';
 import { FileTaskRegistry } from '../../src/persistence/TaskRegistry.js';
-import { publishAccepted } from '../../src/recovery/publishAccepted.js';
 import { DefaultRecoveryService } from '../../src/recovery/RecoveryService.js';
 import { DefaultRetryPolicy } from '../../src/recovery/RetryPolicy.js';
 import { resolveLimits } from '../../src/runtime/limits.js';
 import { DefaultAcceptancePolicy } from '../../src/verification/AcceptancePolicy.js';
+import { verificationArtifactPath } from '../../src/verification/artifacts.js';
 import { BuildVerifier } from '../../src/verification/BuildVerifier.js';
 import { NodeCommandRunner } from '../../src/verification/CommandRunner.js';
 import { PrService } from '../../src/verification/PrService.js';
@@ -176,7 +177,6 @@ const recovery = new DefaultRecoveryService({
   findPullRequestByHead: github.findPullRequestByHead,
   repoHtmlUrl: 'https://github.com/o/r',
   locksDir,
-  publishAccepted: publishAccepted({ store, workspaces, prs: prService }),
 });
 
 const fakes = fakeServices(new MemoryStateStore(), {
@@ -196,6 +196,11 @@ const prepare = {
     workspaces,
     prs: prService,
     verification,
+    // C21 (b): the engine publishes a task accepted before the crash; RecoveryDeps.publishAccepted stays unwired
+    verificationResults: {
+      read: (r: RunId, executionId: string) =>
+        store.readArtifact<VerificationResult>(r, verificationArtifactPath(executionId)),
+    },
   },
   omega: {
     model: 'scripted',
@@ -236,13 +241,18 @@ if (mode === 'run') {
   process.stderr.write(`run was not killed: ${JSON.stringify(out)}\n`);
   process.exitCode = 9;
 } else {
-  const plan = await recovery.plan(RUN_ID);
-  if (!plan.ok) throw new Error(`plan: ${plan.error.code} ${plan.error.message}`);
-  const loaded = await store.load(RUN_ID);
-  if (!loaded.ok) throw new Error(loaded.error.message);
-  const prepared = await prepareRun({ ...prepare, runId: RUN_ID, bus });
-  if (!prepared.ok) throw new Error(prepared.error.message);
-  const out = await prepared.value.engine.resume(loaded.value.session, plan.value);
-  await prepared.value.runtime.dispose();
-  writeFileSync(join(root, 'resume.json'), JSON.stringify({ out, plan: plan.value }));
+  let plan: RecoveryRecord | undefined;
+  const out = await resumeSession({
+    runId: RUN_ID,
+    repositoryId: 'abcdef123456',
+    store,
+    bus,
+    locksDir,
+    runsDir,
+    heartbeatIntervalMs: 200,
+    prepare,
+    onPlanned: (r) => (plan = r),
+  });
+  writeFileSync(join(root, 'resume.json'), JSON.stringify({ out, plan }));
+  process.exitCode = out.exitCode;
 }
