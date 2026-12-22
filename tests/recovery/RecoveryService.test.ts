@@ -124,7 +124,6 @@ describe('RecoveryService (F65, F67, F68) through the real TaskStateMachine', ()
       'recovery.interrupted_detected',
       'task.skipped_on_resume',
       'recovery.completed',
-      'workspace.reset',
     ]) {
       expect(types).toContain(t);
     }

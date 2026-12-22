@@ -86,9 +86,12 @@ export class SonarAnalysis {
       status: 'unavailable',
       projectKey: this.cfg.projectKey,
       branch,
+      ...(pr ? { pullRequest: pr.key } : {}), // Chetan's issue check reads the pull request then
       revision,
       dashboardUrl: `${this.cfg.hostUrl}/dashboard?id=${encodeURIComponent(this.cfg.projectKey)}&branch=${encodeURIComponent(branch)}`,
     };
+    // Not `.scannerwork` in the checkout: those files would change the revision that is being verified.
+    const workDir = path.join(path.resolve(logDir), pr ? 'scannerwork-pr' : 'scannerwork');
     const scan = await this.runner.run(
       {
         id: pr ? 'sonar-scan-pr' : 'sonar-scan',
@@ -101,6 +104,7 @@ export class SonarAnalysis {
           '@sonar/scan',
           `-Dsonar.organization=${this.cfg.organization}`,
           `-Dsonar.projectKey=${this.cfg.projectKey}`,
+          `-Dsonar.working.directory=${workDir}`,
           ...(pr
             ? [
                 `-Dsonar.pullrequest.key=${pr.key}`,
@@ -120,7 +124,7 @@ export class SonarAnalysis {
         qualityGate: mapQualityGate({ ok: false }),
         scanFailed: !scan.timedOut,
       };
-    const rt = await fs.readFile(path.join(cwd, '.scannerwork', 'report-task.txt'), 'utf8').catch(() => '');
+    const rt = await fs.readFile(path.join(workDir, 'report-task.txt'), 'utf8').catch(() => '');
     const ceTaskId = parseReportTask(rt).ceTaskId;
     if (!ceTaskId)
       return { analysis: { ...base, status: 'unavailable' }, qualityGate: mapQualityGate({ ok: false }) };

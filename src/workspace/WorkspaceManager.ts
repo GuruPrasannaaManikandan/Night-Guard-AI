@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { Result } from '../contracts/common.js';
+import type { EventBus } from '../contracts/events.js';
 import { taskKeyOf } from '../contracts/ids.js';
 import type { BranchInfo } from '../contracts/repository.js';
 import type { Task } from '../contracts/tasks.js';
@@ -39,11 +40,15 @@ export interface WorkspaceManagerOptions {
   defaultBranch: string;
   git: GitRunner;
   ledger: IdempotencyLedger;
+  /** Receives workspace.created / reset / removed (matrix §8). */
+  bus?: Pick<EventBus, 'emit'>;
 }
 
 /** What the ledger keeps per worktree: the Workspace plus the main-checkout snapshot taken at creation. */
 interface WorktreeRecord {
   workspace: Workspace;
+  runId?: string;
+  taskId?: string;
   porcelainBefore: string;
   defaultShaBefore: string;
 }
@@ -60,30 +65,30 @@ export class WorkspaceManager {
   async create(task: Task, baseSha: string): Promise<Result<Workspace>> {
     const branch = repairBranch(task);
     const dir = path.resolve(this.o.worktreesDir, taskKeyOf(task.kind, task.taskId));
-    const prev = (await this.o.ledger.get(opKeys.worktree(branch))) as WorktreeRecord | undefined;
+    const prev = await this.recordOf(branch);
     if (prev && (await this.exists(prev.workspace))) return ok(prev.workspace);
-    const taken = await fs.access(dir).then(
-      () => true,
-      () => false,
-    );
-    if (taken) {
-      return fail(
-        makeError('ISOLATION_FAILED', `worktree directory already exists: ${dir}`, C, 'create', {
-          taskId: task.taskId,
-        }),
-      );
-    }
     try {
       const snap = await this.snapshot();
-      await fs.mkdir(path.dirname(dir), { recursive: true });
-      await this.g(['worktree', 'add', '-b', branch, dir, baseSha]);
+      const found = await this.occupant(dir);
+      if (found === 'foreign') throw new Error(`worktree directory already exists: ${dir}`);
+      // The same task (same issue, same base) had a worktree in an earlier run. That run is over (this one
+      // holds the repository lock), so its worktree makes room; its branch stays.
+      if (found && found !== branch) await this.g(['worktree', 'remove', '--force', dir]);
+      // `found === branch`: this run's own worktree; the process died before recording it.
+      if (found !== branch) {
+        await fs.mkdir(path.dirname(dir), { recursive: true });
+        await this.g(['worktree', 'add', '-b', branch, dir, baseSha]);
+      }
       const ws: Workspace = { path: dir, branch, baseSha, createdAt: new Date().toISOString() };
       const rec: WorktreeRecord = {
         workspace: ws,
+        runId: task.runId,
+        taskId: task.taskId,
         porcelainBefore: snap.porcelain,
         defaultShaBefore: snap.defaultSha,
       };
       await this.o.ledger.record(opKeys.worktree(branch), rec);
+      await this.emit('workspace.created', ws, rec);
       return ok(ws);
     } catch (e) {
       return fail(
@@ -92,6 +97,45 @@ export class WorkspaceManager {
         }),
       );
     }
+  }
+
+  private async recordOf(branch: string): Promise<WorktreeRecord | undefined> {
+    return (await this.o.ledger.get(opKeys.worktree(branch))) as WorktreeRecord | undefined;
+  }
+
+  private async emit(
+    type: 'workspace.created' | 'workspace.reset' | 'workspace.removed',
+    ws: Workspace,
+    rec: WorktreeRecord | undefined,
+  ): Promise<void> {
+    if (!this.o.bus || !rec?.runId) return;
+    await this.o.bus.emit({
+      runId: rec.runId,
+      type,
+      ...(rec.taskId ? { taskId: rec.taskId } : {}),
+      status: 'info',
+      data: { path: ws.path, branch: ws.branch, baseSha: ws.baseSha },
+    });
+  }
+
+  /**
+   * What is at `dir`: nothing, a worktree NightGuard made for this repository (its branch), or something
+   * else, which is never touched.
+   */
+  private async occupant(dir: string): Promise<string | 'foreign' | null> {
+    const real = await fs.realpath(dir).catch(() => null);
+    if (real === null) return null;
+    const at = async (cwd: string) => {
+      const r = await this.o.git.run(cwd, ['rev-parse', '--show-toplevel', '--git-common-dir']);
+      const [top, common] = r.stdout.split(/\r?\n/);
+      if (r.exitCode !== 0 || !top || !common) return null;
+      return { top: await fs.realpath(top), common: await fs.realpath(path.resolve(cwd, common)) };
+    };
+    const [here, target] = await Promise.all([at(dir), at(this.o.targetRepo)]);
+    if (!here || here.top !== real || here.common !== target?.common) return 'foreign';
+    const head = await this.o.git.run(dir, ['symbolic-ref', '--short', 'HEAD']);
+    const branch = head.stdout.trim();
+    return head.exitCode === 0 && REPAIR_BRANCH.test(branch) ? branch : 'foreign';
   }
 
   async exists(ws: Workspace): Promise<boolean> {
@@ -105,6 +149,7 @@ export class WorkspaceManager {
   async reset(ws: Workspace): Promise<void> {
     await this.g(['reset', '--hard', ws.baseSha], ws.path);
     await this.g(['clean', '-fdx'], ws.path);
+    await this.emit('workspace.reset', ws, await this.recordOf(ws.branch));
   }
 
   async snapshot(): Promise<{ porcelain: string; defaultSha: string }> {
@@ -130,6 +175,9 @@ export class WorkspaceManager {
   /**
    * Port signature `(ws, before)`; `allowedFiles` (the plan's files) is an optional extension so out-of-scope
    * edits are detected here. Without it, outOfScopeFiles is not computed (empty).
+   *
+   * The default branch is compared with the snapshot taken when the worktree was created: the same local ref
+   * both times. `before.defaultBranchSha` is the remote's (matrix §6.3), which a local branch may trail.
    */
   async verifyIsolation(
     ws: Workspace,
@@ -137,28 +185,40 @@ export class WorkspaceManager {
     allowedFiles?: string[],
   ): Promise<VerificationEvidence['isolation']> {
     const after = await this.snapshot();
-    const rec = (await this.o.ledger.get(opKeys.worktree(ws.branch))) as WorktreeRecord | undefined;
+    const rec = await this.recordOf(ws.branch);
+    const defaultShaBefore = rec?.defaultShaBefore ?? before.defaultBranchSha;
     const porcelainOk = rec ? rec.porcelainBefore === after.porcelain : true;
     const allowed = allowedFiles ? new Set(allowedFiles.map((f) => f.replace(/\\/g, '/'))) : null;
     const outOfScopeFiles = allowed ? (await this.changedFiles(ws)).filter((f) => !allowed.has(f)) : [];
     return {
       verified:
         porcelainOk &&
-        before.defaultBranchSha === after.defaultSha &&
+        defaultShaBefore === after.defaultSha &&
         REPAIR_BRANCH.test(ws.branch) &&
         outOfScopeFiles.length === 0,
-      defaultBranchShaBefore: before.defaultBranchSha,
+      defaultBranchShaBefore: defaultShaBefore,
       defaultBranchShaAfter: after.defaultSha,
       outOfScopeFiles,
     };
   }
 
-  /** Only after acceptance (matrix §6.3): message + NightGuard trailers. Returns the commit SHA. */
-  async commit(ws: Workspace, task: Task, msg: string): Promise<string> {
+  /**
+   * Only after acceptance (matrix §6.3): message + NightGuard trailers. Returns the commit SHA.
+   * With `acceptedRevision` (VerificationResult.revision) a worktree that changed since is refused.
+   */
+  async commit(ws: Workspace, task: Task, msg: string, acceptedRevision?: string): Promise<string> {
     if (task.state !== 'accepted') {
       throw new NightGuardFailure(
         makeError('ILLEGAL_STATE', `commit requires an accepted task, got ${task.state}`, C, 'commit', {
           taskId: task.taskId,
+        }),
+      );
+    }
+    if (acceptedRevision !== undefined && (await this.worktreeRevision(ws)) !== acceptedRevision) {
+      throw new NightGuardFailure(
+        makeError('ISOLATION_FAILED', 'the worktree changed after it was verified', C, 'commit', {
+          taskId: task.taskId,
+          details: { path: ws.path, acceptedRevision },
         }),
       );
     }
@@ -200,8 +260,10 @@ export class WorkspaceManager {
     return ok(undefined);
   }
 
+  /** The branch stays; a worktree that cannot be deleted (a file still open on Windows) is left in place. */
   async remove(ws: Workspace): Promise<void> {
-    await this.o.git.run(this.o.targetRepo, ['worktree', 'remove', '--force', ws.path]);
+    const r = await this.o.git.run(this.o.targetRepo, ['worktree', 'remove', '--force', ws.path]);
+    if (r.exitCode === 0) await this.emit('workspace.removed', ws, await this.recordOf(ws.branch));
   }
 
   /**

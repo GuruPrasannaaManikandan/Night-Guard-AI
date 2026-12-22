@@ -275,13 +275,6 @@ export class DefaultRecoveryService implements RecoveryService {
     let t = await this.toInterrupted(runId, task);
     if (t.workspace && (await this.d.workspace.exists(t.workspace))) {
       await this.d.workspace.reset(t.workspace); // Tirion is not idempotent: always restart from baseSha
-      await this.emit({
-        runId,
-        type: 'workspace.reset',
-        taskId: t.taskId,
-        status: 'info',
-        data: { path: t.workspace.path, branch: t.workspace.branch, baseSha: t.workspace.baseSha },
-      });
     }
     if (t.state === 'interrupted') {
       t = await this.d.transition(runId, t.taskId, 'retry_pending', {

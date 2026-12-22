@@ -1,13 +1,19 @@
 /**
- * CommandRunner — doc 03 §2.1 (F54/F55/F78). Node child_process, shell:false, timeout with SIGTERM then
- * SIGKILL after 10 s, stdout/stderr streamed to capped files, minimal environment without tokens.
- * (execa/string-argv from the doc are replaced by built-ins to keep the dependency set unchanged.)
+ * CommandRunner — doc 03 §2.1 (F54/F55/F78). No shell, timeout with SIGTERM then SIGKILL after 10 s,
+ * stdout/stderr streamed to capped files, minimal environment without tokens.
+ *
+ * cross-spawn starts the program: npm, npx and pnpm are `.cmd` files on Windows, which only cmd.exe can
+ * run, and it escapes the arguments for it. A timeout or an abort ends the whole process tree: `npm test`
+ * is a shell, npm, node and the test workers, and ending only the first leaves the others running in a
+ * worktree that is about to be reset.
  */
-import { spawn } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { createWriteStream, promises as fs } from 'node:fs';
 import type { WriteStream } from 'node:fs';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
+import spawn from 'cross-spawn';
 import type { CommandResult } from '../contracts/verification.js';
 import { makeError, NightGuardFailure } from '../core/errors.js';
 
@@ -28,6 +34,8 @@ export interface CommandRunner {
 }
 
 export const OUTPUT_CAP_BYTES = 10 * 1024 * 1024;
+/** How long to wait for output after the program ended, when something it started still holds the pipes. */
+const DRAIN_MS = 5_000;
 const META = /[;|&><$`]/;
 const SECRET_ENV = /^(GITHUB_TOKEN|SONAR_TOKEN|.*_API_KEY|TIRION_CREDENTIALS_JSON|OMEGA_STORE_KEY)$/i;
 
@@ -106,6 +114,34 @@ function pipeCapped(src: Readable | null, dst: WriteStream, cap: number): Promis
   });
 }
 
+/** Commands still running; ended when this process exits, so a forced exit leaves no build behind. */
+const running = new Set<ChildProcess>();
+let exitHook = false;
+function track(child: ChildProcess): void {
+  running.add(child);
+  if (exitHook) return;
+  exitHook = true;
+  process.on('exit', () => {
+    for (const c of running) killTree(c, 'SIGKILL', true);
+  });
+}
+
+function killTree(child: ChildProcess, signal: 'SIGTERM' | 'SIGKILL', sync = false): void {
+  if (child.pid === undefined) return;
+  if (process.platform === 'win32') {
+    // Windows has neither process groups nor SIGTERM for console programs: taskkill ends the tree at once.
+    const args = ['/pid', String(child.pid), '/T', '/F'];
+    if (sync) spawnSync('taskkill', args, { windowsHide: true, stdio: 'ignore' });
+    else execFile('taskkill', args, { windowsHide: true }, () => undefined);
+    return;
+  }
+  try {
+    process.kill(-child.pid, signal); // the group: the child is started as its leader
+  } catch {
+    // already gone
+  }
+}
+
 export class NodeCommandRunner implements CommandRunner {
   constructor(
     private readonly capBytes = OUTPUT_CAP_BYTES,
@@ -125,21 +161,38 @@ export class NodeCommandRunner implements CommandRunner {
     let timedOut = false;
     let spawnError: Error | undefined;
 
+    const aborted = (): CommandResult => ({
+      command: spec.argv.join(' '),
+      cwd: spec.cwd,
+      exitCode: null,
+      signal: 'SIGTERM',
+      durationMs: Date.now() - start,
+      stdoutPath,
+      stderrPath,
+      timedOut: false,
+    });
+    if (signal?.aborted) {
+      await Promise.all([out, errS].map((s) => new Promise<void>((done) => s.end(done))));
+      return aborted();
+    }
     const child = spawn(spec.argv[0]!, spec.argv.slice(1), {
       cwd: spec.cwd,
       shell: false,
       env: { ...minimalEnv(spec.env), ...(spec.secretEnv ?? {}) },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
+      detached: process.platform !== 'win32', // its own process group, see killTree
     });
+    track(child);
     const pipes = Promise.all([
       pipeCapped(child.stdout, out, this.capBytes),
       pipeCapped(child.stderr, errS, this.capBytes),
     ]);
     let killTimer: NodeJS.Timeout | undefined;
+    let drainTimer: NodeJS.Timeout | undefined;
     const kill = () => {
-      child.kill('SIGTERM');
-      killTimer = setTimeout(() => child.kill('SIGKILL'), this.forceKillAfterMs);
+      killTree(child, 'SIGTERM');
+      killTimer = setTimeout(() => killTree(child, 'SIGKILL'), this.forceKillAfterMs);
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -154,12 +207,22 @@ export class NodeCommandRunner implements CommandRunner {
           spawnError = e;
           resolve({ code: null, sig: null });
         });
+        child.on('exit', () => {
+          // The program is done; a background process it left behind must not keep us waiting for `close`.
+          drainTimer = setTimeout(() => {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+          }, DRAIN_MS);
+        });
         child.on('close', (c, s) => resolve({ code: c, sig: s }));
       },
     );
     clearTimeout(timer);
     if (killTimer) clearTimeout(killTimer);
+    if (drainTimer) clearTimeout(drainTimer);
     signal?.removeEventListener('abort', onAbort);
+    if (process.platform !== 'win32') killTree(child, 'SIGKILL'); // whatever is left of the group
+    running.delete(child);
     await pipes;
     if (spawnError) await fs.appendFile(stderrPath, `[nightguard] spawn failed: ${spawnError.message}\n`);
     return {
