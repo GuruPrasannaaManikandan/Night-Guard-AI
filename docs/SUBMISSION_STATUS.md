@@ -20,9 +20,11 @@ SonarQube or GitHub at work.
 
 - No full NightGuard run against the real services.
 - No unattended run of six hours, so there is no log of one. It can no longer finish before the deadline.
-- No SonarQube Cloud gate confirmed for this repository. A lookup of the key `GuruPrasannaaManikandan_Night-Guard-AI`
-  found no project; it may exist under another key.
-- No demo video.
+- SonarQube Cloud: the project exists since this evening
+  ([overview](https://sonarcloud.io/project/overview?id=GuruPrasannaaManikandan_Night-Guard-AI)). The first scan of `main`
+  (`b3401b9`) found 47 open issues. The gate is computed from the second scan
+  on; the project page shows its current state.
+- No demo video linked here yet.
 - Tirion was not the main tool for building the application (see "AI Tools Used" in the README).
 
 ## Text for the submission form
@@ -45,6 +47,5 @@ Say on screen and aloud that the services are stand-ins.
 ## Still needs a person
 
 1. Decide whether to submit without the six-hour run.
-2. Check or create the SonarQube Cloud project (repository owner).
-3. Approve and merge the pull request that adds this file.
-4. Record the video, fill in the feedback form, submit.
+2. Check the quality gate on the SonarQube Cloud project page.
+3. Record the video, fill in the feedback form, submit.
