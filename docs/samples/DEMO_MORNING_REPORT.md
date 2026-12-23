@@ -6,6 +6,11 @@
 
 What was set up: three SonarQube issues. The process was killed in the middle of the second repair and continued with
 `nightguard resume`. The third repair was made to leave its issue in place, to show that NightGuard rejects it and says so.
+
+What happened: one repair was accepted, one failed as intended, and the interrupted one could not get a clean worktree after
+the kill (`ISOLATION_FAILED`), so NightGuard left it for a human. In a run with the same setup a minute earlier, the
+interrupted repair was completed and accepted. We have not found the cause of the difference yet.
+
 The sentence under "Narrative" and the model name come from the scripted stand-in model.
 
 Below is the `report.md` that NightGuard wrote. Its text and numbers are unchanged; only the table spacing was formatted.
