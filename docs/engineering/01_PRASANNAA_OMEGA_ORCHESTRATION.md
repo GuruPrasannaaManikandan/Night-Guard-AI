@@ -271,7 +271,7 @@ Automatic edges: two tasks whose `RepairPlan.files` intersect get `dependsOn` fr
 ```ts
 export interface WorkflowEngine {
   start(session: MaintenanceSession): Promise<void>;
-  resume(runId: RunId, plan: RecoveryRecord): Promise<void>;
+  resume(session: MaintenanceSession, record: RecoveryRecord): Promise<void>; // calls RecoveryService.apply (C14)
   requestStop(reason: string): Promise<void>;
 }
 ```
@@ -286,7 +286,7 @@ while !stopRequested && now < deadline && tasksStarted < maxTasksPerRun:
   if queue empty: stopWhenIdle ? break : wait until next rediscovery
 finish(): reporter, session.completed, final checkpoint
 ```
-Each launch runs stages `repair → verify → publish` with an `AbortController` tied to `ShutdownController`. Limits (F78): Tirion `--timeout` and supervisor `timeoutMs = tirion.timeoutSec*1000 + 60s`; Omega `maxRunDurationMs`; `maxHandoffs: 1`; `maxTasksPerRun`; `maxDurationMinutes`. Exceeding emits `limit.exceeded`.
+Each launch runs stages `repair → verify → publish` with an `AbortController` tied to `ShutdownController`. Limits (F78): Tirion `--timeout` and supervisor `timeoutMs = tirion.timeoutSec*1000 + 60s`; Omega `maxRunDurationMs`; `maxHandoffs: 1`; `maxTasksPerRun`; `maxDurationMinutes`. Exceeding emits `limit.exceeded`. `maxDurationMinutes` and `maxTasksPerRun` apply per process: a resumed run gets both again (C20).
 
 ### 4.7 Failure handling (F46)
 
@@ -296,7 +296,7 @@ Each launch runs stages `repair → verify → publish` with an `AbortController
 
 - `SessionManager.create(options)` → runId (INTEGRATION_MATRIX §6.1), acquires `.nightguard/locks/<repositoryId>.lock` (exclusive create, contains pid + runId; stale if pid dead), `StateStore.createRun`, emits `session.started`.
 - `Scheduler` (F73, P1): `--start-at` only; emits `session.scheduled`; sleeps with `setTimeout` chunks ≤ 60 s; past/invalid timestamp ⇒ `CONFIG_INVALID`. `--cron` is **deferred (P2)**: CLI prints "scheduled cron execution is not implemented (P2)".
-- `Detach` (F74): parent spawns `process.execPath dist/cli.js run --internal-child --run-id <id>` with `detached: true`, `stdio: ['ignore', logFd, logFd]`, `child.unref()`; waits ≤ 30 s for `session.started` in events.jsonl, then prints runId. On Linux/WSL run inside `tmux` or `nohup` for the six-hour run as a belt-and-braces measure.
+- `Detach` (F74): parent spawns `process.execPath dist/cli.js run --internal-child --run-id <id>` with `detached: true`, `stdio: ['ignore', logFd, logFd]`, `child.unref()`; waits ≤ 30 s for `session.started` in events.jsonl, then prints runId. `resume --detach` waits for a new `recovery.completed` instead (C24). On Linux/WSL run inside `tmux` or `nohup` for the six-hour run as a belt-and-braces measure.
 - `Heartbeat` (F76): every 15 s writes `heartbeat.json { runId, pid, ts, activeTaskIds, counts }`.
 - `ShutdownController` (F77): SIGINT/SIGTERM handlers + polling `runs/<runId>/STOP` (Windows-safe `nightguard stop`). Sequence: `session.shutdown_requested` → stop launching → `supervisor.cancel(sessionId, 'shutdown')` for active Tirion sessions, wait ≤ 30 s → transition active tasks to `interrupted` → `StateStore.flush()` (Deeraj) → checkpoint(`shutdown`) → `session.stopped` → exit 0. A second signal exits immediately with code 130 (state still loadable because every write is atomic).
 
@@ -463,7 +463,7 @@ Each block below is the binding acceptance specification for one function you ow
 | **Expected behaviour** | `AgentStatusTracker` keeps `AgentStatus` per agent, persisted via StateStore with `updatedAt`; status older than `heartbeatStaleMs` reported `stale`. |
 | **Preconditions** | Runtime initialised. |
 | **Input** | Agent lifecycle events. |
-| **Expected output** | `AgentStatusRecord { agentId, role, status: AgentState, currentTaskId?, updatedAt }`. |
+| **Expected output** | `AgentStatusRecord { agentId, status: AgentState, currentTaskId?, lastError?, updatedAt }`; the role is in `AgentDescriptor`. |
 | **Success condition** | Success and failure runs show `initialising->idle->running->idle` and `running->failed` transitions. |
 | **Failure condition** | Stale record shown `stale` in `nightguard status`. |
 | **Test procedure** | Unit test + CLI status inspection. |
@@ -542,10 +542,10 @@ Each block below is the binding acceptance specification for one function you ow
 | **Priority / owner / status** | P0 · Prasannaa · planned |
 | **Priority rationale** | Run outlives the terminal. |
 | **Dependencies** | F75 |
-| **Expected behaviour** | `nightguard run --detach` spawns a detached child (`child_process.spawn` with `detached:true, stdio` to log file), writes `runs/<runId>/pid`; parent prints runId and exits 0. |
+| **Expected behaviour** | `nightguard run --detach` spawns a detached child (`child_process.spawn` with `detached:true, stdio` to log file), which writes `runs/<runId>/pid.json` once it holds the lock; parent prints runId and exits 0. |
 | **Preconditions** | — |
 | **Input** | `RunOptions`. |
-| **Expected output** | runId; pid file. |
+| **Expected output** | runId; `pid.json`. |
 | **Success condition** | After closing terminal, `nightguard status --run-id` from a new shell shows progress. |
 | **Failure condition** | Child failing to start reported by parent (waits for `session.started` event up to 30s). |
 | **Test procedure** | Manual procedure + integration test spawning and polling. |
@@ -558,7 +558,7 @@ Each block below is the binding acceptance specification for one function you ow
 | **Priority / owner / status** | P0 · Prasannaa · planned |
 | **Priority rationale** | Run identity. |
 | **Dependencies** | F63 |
-| **Expected behaviour** | `SessionManager` creates `runId` = `ng-<UTC yyyyMMdd-HHmmss>-<6 hex>`; one active run per repository enforced by lock file `runs/.lock-<repositoryId>`. |
+| **Expected behaviour** | `SessionManager` creates `runId` = `ng-<UTC yyyyMMdd-HHmmss>-<6 hex>`; one active run per repository enforced by lock file `.nightguard/locks/<repositoryId>.lock`. |
 | **Preconditions** | — |
 | **Input** | Start request. |
 | **Expected output** | `MaintenanceSession`. |

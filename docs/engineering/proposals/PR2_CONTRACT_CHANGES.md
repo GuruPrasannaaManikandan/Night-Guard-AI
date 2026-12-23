@@ -1,6 +1,6 @@
 # Proposed INTEGRATION_MATRIX changes from PR #2 (needs four-way confirmation)
 
-**Status: proposal. `INTEGRATION_MATRIX.md` has not been changed.** It raises Gemini review finding #3 on PR #2: `src/contracts/` differs from the matrix without four-way approval. PR #2 implements the recommended option of each review-package decision (D1–D18). Once the owners below confirm, the matrix is edited in a separate docs PR. If an owner rejects a change, the code is reverted to the matrix text in this PR before merge.
+**Status: written into `INTEGRATION_MATRIX.md` v1.1 and docs 01, 03 and 04. The approvals that are still missing are listed under [Sign-off](#sign-off).** The column "Matrix today" shows the text before that. This list raised Gemini review finding #3 on PR #2: `src/contracts/` differs from the matrix without four-way approval. PR #2 implements the recommended option of each review-package decision (D1–D18). If an owner rejects a change, the code and the matrix go back to the earlier text.
 
 Every change is **additive or type-compatible** unless marked ⚠.
 
@@ -46,6 +46,7 @@ Recorded on [issue #6](https://github.com/GuruPrasannaaManikandan/Night-Guard-AI
 | Agneay | C1, C2, C4, C7, C8, C13, C18, C20, C22, C23, C24 | C26, C27, C28 |
 | Prasannaa | author of the proposals | confirmation of C25 to C28 |
 
+- **C2, C16, C17 and C19** name all owners. Only Agneay has answered, for C2.
 - **C23 is complete:** the engine emits one `pr.failed` for every accepted repair that could not be published, and `PrService` emits none.
 - **C24:** the owners approved an event `session.resumed`; the code reaches the same with `recovery.completed` and `afterSeq`, without a new event.
 - **Ctrl+C** (question 4 on the issue): the first one stops the run in order and is 0, a second one forces 130, as Agneay proposed and F77 says.

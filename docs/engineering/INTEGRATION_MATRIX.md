@@ -7,7 +7,7 @@
 | Field | Value |
 |---|---|
 | Document | `docs/engineering/INTEGRATION_MATRIX.md` — **authoritative**. If any developer document disagrees with this file, this file wins and the developer document must be corrected. |
-| Status | Draft v1.0, 2026-12-21. Every function is `planned`; no code exists yet. |
+| Status | v1.1, 2026-12-22: §6–§11 updated with the contract changes C1–C28 ([list and sign-offs](proposals/PR2_CONTRACT_CHANGES.md), issue #6). The `planned` marks in §13 are from v1.0; the current state of each function is in `docs/evidence/`. |
 | Companion documents | [01 Prasannaa — Omega Orchestration](01_PRASANNAA_OMEGA_ORCHESTRATION.md) · [02 Chetan — Tirion + SonarQube](02_CHETAN_TIRION_SONARQUBE.md) · [03 Deeraj — Verification + Recovery](03_DEERAJ_VERIFICATION_RECOVERY.md) · [04 Agneay — GitHub, CLI, Reporting](04_AGNEAY_GITHUB_CLI_REPORTING.md) |
 
 ---
@@ -231,8 +231,9 @@ Pipeline: `scout → planner → (per task) repair → verifier → [accepted �
 | `repositoryId` | `sha256(<normalised origin URL or absolute root path>)` first 12 hex | yes |
 | `issueId` | `sonar:<sonarIssueKey>` / `pr:<n>:<checkRunId>` / `flaky:<suite>::<test>` / `dep:<name>@<from>-><to>` | yes |
 | `taskId` | `t-` + first 16 hex of `sha256(repositoryId + kind + issueId + baseSha)` | yes (deterministic ⇒ dedup) |
+| `discoveryTaskId` | `dt-<runId>-<cycle, 3 digits>`: one scout + planner cycle, never a `Task`. Readers of `taskId` in events and messages must accept it (C1) | yes |
 | `taskKey` (branch-safe) | `<kind>-<first 8 of taskId>`, e.g. `sonar-3f9a01bc` | yes |
-| `executionId` | `x-<taskId>-<attempt>-<stage>` | yes |
+| `executionId` | `x-<taskId>-<attempt>-<stage>`. A verification has its own, `…-verify`: its result is stored and read under it, never under the id of the repair (C21) | yes |
 | `checkpointId` | `<runId>#<seq>` (seq monotonic integer) | yes |
 | `eventId` | ULID | n/a |
 
@@ -253,13 +254,16 @@ Pipeline: `scout → planner → (per task) repair → verifier → [accepted �
       prompts/<taskId>-<attempt>.md
       tirion/<executionId>.result.json, .stderr.log
       verification/<executionId>/build.log, test.log, sonar.json
-      heartbeat.json, pid
+      stage-outputs/<executionId>.json # written with StateStore.writeArtifact (C10)
+      heartbeat.json, pid.json       # pid.json is written by the session itself, once it holds the lock (C16, C24)
       report.md, report.json, report.html
   .nightguard/                       # gitignored working data
     omega/runs.json                  # FileDurableRunStore
     omega/subagent-sessions.json     # FileSubagentSessionStore
     worktrees/<taskKey>/             # git worktrees of the TARGET repo
     locks/<repositoryId>.lock
+    locks/<repositoryId>.lock.<pid>.<rand>.tmp   # for a moment, while a lock is created (C19)
+    locks/<repositoryId>.lock.break/             # only while a stale lock is removed (C19)
 ```
 
 Worktrees are created by `git -C <targetRepo> worktree add`, but stored under NightGuard's `.nightguard/worktrees` (configurable `workspace.dir`) so the target checkout is never modified.
@@ -287,6 +291,8 @@ All types below are the binding contract. Runtime validation uses zod schemas in
 export type ISODateTime = string;      // ISO-8601 UTC with 'Z'
 export type RunId = string;            // ng-YYYYMMDD-HHMMSS-xxxxxx
 export type TaskId = string;           // t-<16 hex>
+export type DiscoveryTaskId = string;  // dt-<runId>-NNN (C1)
+export type WorkItemId = TaskId | DiscoveryTaskId; // what a message or an event may be about (C1)
 export type AgentId = 'scout' | 'planner' | 'repair' | 'verifier' | 'reporter';
 
 export type DataStatus = 'available' | 'unavailable' | 'not_configured' | 'not_attempted';
@@ -328,6 +334,7 @@ export interface RepositoryContext {
 export interface GitHubRepository {
   owner: string; name: string; fullName: string;
   defaultBranch: string; private: boolean; htmlUrl: string;
+  permissions?: { admin?: boolean; maintain?: boolean; push?: boolean; triage?: boolean; pull?: boolean }; // C26
 }
 export interface BranchInfo {
   current: string | null;              // null when detached
@@ -340,10 +347,11 @@ export interface BranchInfo {
   repairBranches: string[];            // match ^nightguard/
   source: 'github' | 'origin_head' | 'config';
 }
+export type ManifestKind = 'npm' | 'maven' | 'gradle' | 'python' | 'go' | 'sonar' | 'other'; // C26
 export interface ScanResult {
   rootPath: string; scannedAt: ISODateTime;
   files: { path: string; sizeBytes: number; language?: string }[];
-  manifests: { path: string; kind: 'npm' | 'maven' | 'gradle' | 'python' | 'go' | 'sonar' | 'other' }[];
+  manifests: { path: string; kind: ManifestKind }[];
   projectTypes: string[];              // e.g. ['node','typescript']
   detectedCommands: { build?: string; test?: string };
   warnings: NightGuardError[];
@@ -355,6 +363,12 @@ export interface RepositoryConfig {
   protectedPaths: string[];            // globs NightGuard must never modify, default ['.github/**','**/*.lock','**/.env*']
   defaultBranchOverride?: string;
 }
+// F05 (C26). A value that could not be measured is null, never 0.
+export interface RepositoryHealthItem {
+  metric: string; value: number | string | boolean | null;
+  status: 'measured' | 'unavailable' | 'not_configured'; source: string;
+}
+export interface RepositoryHealth { generatedAt: ISODateTime; items: RepositoryHealthItem[]; }
 ```
 
 ### 7.3 Session, workflow, agents (`src/contracts/orchestration.ts`) — producer: Prasannaa
@@ -393,6 +407,7 @@ export interface Workflow {
   kind: WorkflowKind;
   state: 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
   taskIds: TaskId[];
+  error?: NightGuardError;             // why it is `failed` (C28)
 }
 
 export type AgentState = 'initialising' | 'idle' | 'running' | 'completed' | 'failed' | 'interrupted' | 'stale';
@@ -405,14 +420,32 @@ export interface AgentDescriptor {
 }
 export interface AgentStatusRecord {
   agentId: AgentId; status: AgentState;
-  currentTaskId?: TaskId; lastError?: NightGuardError; updatedAt: ISODateTime;
+  currentTaskId?: WorkItemId; lastError?: NightGuardError; updatedAt: ISODateTime;
 }
 export interface AgentMessage<P = unknown> {
   messageId: string;                   // ULID
-  runId: RunId; taskId: TaskId; correlationId: string; // = executionId
+  runId: RunId; taskId: WorkItemId; correlationId: string; // = executionId
   from: AgentId; to: AgentId;
   type: 'stage_output' | 'stage_failed' | 'needs_human' | 'uncertain' | 'ack';
   payload: P; sentAt: ISODateTime;
+}
+export interface DiscoveryCycle {      // C1: one scout + planner cycle, in RunState.discoveries
+  discoveryTaskId: DiscoveryTaskId; runId: RunId;
+  cycle: number;                       // starts at 1
+  state: 'running' | 'completed' | 'failed' | 'interrupted';
+  startedAt: ISODateTime; endedAt?: ISODateTime;
+  createdTaskIds: TaskId[]; linkedTaskIds: TaskId[]; error?: NightGuardError;
+}
+export interface ExecutionLimits {     // C7: effective limits (F43, F78)
+  maxConcurrentTasks: number; maxTasksPerRun: number; maxAttempts: number; maxDurationMinutes: number;
+  rediscoverEveryMinutes: number; stopWhenIdle: boolean;
+  tirionTimeoutSec: number; commandTimeoutSec: number;
+  verificationTimeoutSec: number;      // one whole verification, derived from the limits of its steps (C25)
+  omegaMaxRunDurationMs: number; maxHandoffs: number;
+}
+export interface RunProgress {         // C7: `nightguard status` (F76)
+  runId: RunId; state: SessionState; activeTaskIds: TaskId[]; counts: Record<TaskState, number>;
+  agents: AgentStatusRecord[]; heartbeatAt?: ISODateTime; stale: boolean;
 }
 ```
 
@@ -420,13 +453,18 @@ export interface AgentMessage<P = unknown> {
 
 ```ts
 export type TaskKind = 'sonar_issue' | 'pr_failure' | 'flaky_test' | 'dependency_update';
-export type TaskStage = 'plan' | 'repair' | 'verify' | 'publish' | 'report';
+export type TaskStage = 'discover' | 'plan' | 'repair' | 'verify' | 'publish' | 'report';
 export type TaskPriority = 'critical' | 'high' | 'medium' | 'low';
 
 export type TaskState =
   | 'queued' | 'assigned' | 'running' | 'verifying'
   | 'accepted' | 'rejected' | 'failed' | 'interrupted' | 'retry_pending'
   | 'awaiting_human_review' | 'skipped' | 'cancelled';
+
+// C4: the reasons that tests assert on; any other text is allowed too.
+export type StateReason =
+  | 'no_change' | 'retries_exhausted' | 'DEPENDENCY_FAILED' | 'BLOCKED_PERMISSIONS' | 'INSUFFICIENT_CONTEXT'
+  | 'quality_gate_failed' | 'agent_unavailable' | 'shutdown' | 'limit_exceeded' | (string & {});
 
 export interface TaskDependency { taskId: TaskId; reason: 'same_file' | 'explicit' | 'ordering'; requiredState: 'accepted' | 'terminal'; }
 
@@ -443,11 +481,12 @@ export interface Task {
   attempt: number;                     // starts at 1
   maxAttempts: number;
   dependsOn: TaskDependency[];
+  discoveryTaskId?: DiscoveryTaskId;   // the cycle that found it (C1)
   planId?: string;
   workspace?: Workspace;
   lastExecutionId?: string;
   pullRequest?: PullRequestRef;
-  stateReason?: string;                // required for rejected/failed/skipped/awaiting_human_review
+  stateReason?: StateReason;           // required for rejected/failed/skipped/awaiting_human_review
   lastError?: NightGuardError;
   createdAt: ISODateTime; updatedAt: ISODateTime;
 }
@@ -505,11 +544,17 @@ export interface RepairPlan {
   verification: VerificationRequirements;
   createdAt: ISODateTime;
 }
+export interface PlanInput {           // C8: input of RepairPlanner.plan (doc 02 §5)
+  runId: RunId; repositoryId: string; baseSha: string; discoveryTaskId: DiscoveryTaskId;
+  issue: MaintenanceIssue; risk: RiskAssessment; prioritised: PrioritisedIssue; scan: ScanResult;
+  maxAttempts: number;
+}
 ```
 
 ### 7.6 Repair execution (`src/contracts/repair.ts`) — producer: Chetan
 
 ```ts
+// src/contracts/workspace.ts, producer: Deeraj; repair.ts re-exports it (C9)
 export interface Workspace { path: string; branch: string; baseSha: string; createdAt: ISODateTime; }
 export interface ChangeSet { files: { path: string; status: 'M' | 'A' | 'D' | 'R' }[]; diffStat: string; patchPath: string; }
 export interface TirionResult {
@@ -557,7 +602,7 @@ export interface VerificationResult {
   decidedAt: ISODateTime;
 }
 export interface PullRequestRef { number: number; url: string; head: string; base: string; draft: boolean; createdAt: ISODateTime; reused: boolean; }
-export interface PullRequestRecord { number: number; title: string; head: string; base: string; author: string; state: 'open' | 'closed' | 'merged'; draft: boolean; headSha: string; updatedAt: ISODateTime; checks?: CheckResult[]; }
+export interface PullRequestRecord { number: number; title: string; head: string; base: string; author: string; state: 'open' | 'closed' | 'merged'; draft: boolean; headSha: string; updatedAt: ISODateTime; body?: string /* C26 */; checks?: CheckResult[]; }
 export interface CheckResult { name: string; checkRunId: number; status: 'success' | 'failure' | 'cancelled' | 'pending' | 'skipped' | 'unknown'; detailsUrl?: string; }
 ```
 
@@ -569,6 +614,7 @@ export interface RunState {
   schemaVersion: number; session: MaintenanceSession; workflows: Workflow[];
   tasks: Record<TaskId, Task>; agents: Record<AgentId, AgentStatusRecord>;
   plans: Record<string, RepairPlan>; issues: Record<string, MaintenanceIssue>;
+  discoveries: Record<DiscoveryTaskId, DiscoveryCycle>;   // C1
   lastCheckpointSeq: number; updatedAt: ISODateTime;
 }
 export interface Checkpoint {
@@ -594,16 +640,19 @@ export interface StateStore {
   createRun(session: MaintenanceSession): Promise<RunState>;
   load(runId: RunId): Promise<Result<RunState>>;
   update(runId: RunId, mutate: (s: RunState) => void): Promise<RunState>; // atomic, serialised per run
-  appendEvent(e: ExecutionEvent): Promise<void>;
+  appendEvent(e: ExecutionEvent): Promise<ExecutionEvent>; // assigns `seq` and returns the stored event (C11)
   appendHistory(r: AttemptRecord): Promise<void>;
   writeCheckpoint(runId: RunId, reason: Checkpoint['reason']): Promise<Result<Checkpoint>>;
   latestCheckpoint(runId: RunId): Promise<Checkpoint | null>;
   listRuns(): Promise<{ runId: RunId; state: SessionState; startedAt: ISODateTime }[]>;
   listHistory(q: { runId: RunId; taskId?: TaskId }): Promise<AttemptRecord[]>;
   readEvents(runId: RunId, opts?: { afterSeq?: number }): AsyncIterable<ExecutionEvent>;
+  writeArtifact(runId: RunId, relPath: string, data: unknown): Promise<Result<string>>; // atomic; returns the path (C10)
   flush(): Promise<void>;
 }
 ```
+
+`FileStateStore` also has `readArtifact<T = unknown>(runId: RunId, relPath: string): Promise<T | undefined>` (C12, approved with this signature). It is not part of the `StateStore` interface in the code yet.
 
 ### 7.9 Events and logs (`src/contracts/events.ts`) — producer: all, sink: Agneay
 
@@ -611,14 +660,14 @@ export interface StateStore {
 export interface ExecutionEvent<T extends EventType = EventType> {
   eventId: string; seq: number;        // seq assigned by StateStore.appendEvent, monotonic per run
   ts: ISODateTime; runId: RunId; type: T;
-  taskId?: TaskId; agentId?: AgentId; executionId?: string;
+  taskId?: WorkItemId; agentId?: AgentId; executionId?: string;
   status?: 'started' | 'succeeded' | 'failed' | 'info';
   durationMs?: number; error?: NightGuardError;
   data: Record<string, unknown>;       // redacted payload; schema per event in §8
 }
 export interface LogRecord {
   ts: ISODateTime; level: 'debug' | 'info' | 'warn' | 'error';
-  runId?: RunId; taskId?: TaskId; agentId?: AgentId; component: string;
+  runId?: RunId; taskId?: WorkItemId; agentId?: AgentId; component: string;
   event?: EventType; operation?: string; status?: string; durationMs?: number;
   msg: string; error?: NightGuardError;
 }
@@ -642,10 +691,28 @@ export interface MorningReport {
   recoveries: RecoveryRecord[];
   outcomes: { ref: string; kind: 'task' | 'operation'; outcome: Outcome; reason: string }[];
   humanActions: { taskId?: TaskId; action: string; reason: string }[];
-  prSummaries?: unknown[];            // P1, PrSummary[]
+  prSummaries?: PrSummary[];          // P1
   dependencies?: unknown;             // P1, DependencyReportSection
+  flakyTests?: FlakyTestVerdict[];    // P1, F26 (C26)
   sections: Record<string, DataStatus>;
   narrative?: { text: string; generatedBy: 'reporter-agent'; model: string }; // optional LLM prose; never source of numbers
+}
+```
+
+Also in `report.ts` (C26, F16–F19, F23, F26, F83):
+
+```ts
+export interface TaskSummary { total: number; byState: Record<TaskState, number>; }
+export interface FlakyTestVerdict { testId: string; passes: number; failures: number; total: number; verdict: 'stable_pass' | 'stable_fail' | 'flaky' | 'insufficient_evidence'; }
+export interface PrChangeEvent { type: 'opened' | 'updated' | 'closed'; prNumber: number; pr: PullRequestRecord; previous?: PullRequestRecord; detectedAt: ISODateTime; }
+export interface PrSnapshot { capturedAt: ISODateTime; repository: string; pullRequests: Record<number, PullRequestRecord>; }
+export interface FailureAnalysis { prNumber?: number; sha: string; check: CheckResult; failingStep?: string; logExcerpt: string; retrieval: 'complete' | 'unavailable'; reason?: string; }
+export interface Diagnosis { observedError: string; evidenceRefs: string[]; hypotheses: { text: string; confidence: number; evidenceRefs: string[] }[]; confirmedCause: string | null; }
+export interface PrSummary {
+  pr: PullRequestRecord; failures: FailureAnalysis[]; diagnosis?: Diagnosis;
+  repairs: { status: 'not_attempted' | 'succeeded' | 'failed'; reason?: string }[];
+  changedFiles: string[]; verification: { name: string; status: CheckResult['status'] }[];
+  unresolved: string[]; outcome: Outcome;
 }
 ```
 
@@ -665,6 +732,9 @@ The JSON Schema `schemas/morning-report.schema.json` is generated from the zod s
 | `task.assigned` | TaskDispatcher (P) | `agentId`, `stage`, `omegaRunId?` |
 | `task.state_changed` | TaskStateMachine (P) | `from`, `to`, `reason?` |
 | `task.handoff` / `task.handoff_failed` | HandoffManager (P) | `from`, `to`, `outputRef` |
+| `task.started` / `task.finished` | WorkflowEngine (P) (C2) | `stage`, `attempt` / `stage`, `state` |
+| `agent.message_rejected` | HandoffManager (P) (C2) | `reason`, `from`, `to`, `type`, `correlationId` |
+| `discovery.started` / `discovery.completed` | WorkflowEngine (P) (C2); `taskId` is a `DiscoveryTaskId` | `cycle` / `cycle`, `state`, `created`, `linked` |
 | `scan.completed` | RepositoryScanner (A) | `files`, `manifests`, `warnings` |
 | `sonar.issues_retrieved` | IssueService (C) | `total`, `fetched`, `complete` |
 | `plan.created` | RepairPlanner (C) | `planId`, `risk.level` |
@@ -672,9 +742,12 @@ The JSON Schema `schemas/morning-report.schema.json` is generated from the zod s
 | `tirion.started` / `tirion.finished` | TirionAdapter (C) | `executionId`, `exitCode`, `classification`, `changedFiles` |
 | `verify.build` / `verify.tests` / `verify.regression` / `verify.analysis` / `verify.quality_gate` / `verify.issue_resolution` | VerificationPipeline (D), C for issue_resolution | `status`, `revision`, refs |
 | `verify.decision` | AcceptancePolicy (D) | `decision`, `reasons` |
-| `pr.created` / `pr.reused` / `pr.failed` | PrService (D) | `number`, `url` |
+| `pr.created` / `pr.reused` | PrService (D) | `number`, `url` |
+| `pr.failed` | WorkflowEngine (P): one for every accepted repair that could not be published (C23) | none; the reason is in the event's `error` |
+| `pr.opened` / `pr.updated` / `pr.closed` | PrMonitor (A): changes to other people's pull requests (C26) | `prNumber`, `head`, `headSha` |
 | `checkpoint.written` / `checkpoint.failed` | CheckpointService (D) | `seq`, `reason` |
 | `recovery.started` / `recovery.interrupted_detected` / `task.skipped_on_resume` / `recovery.completed` / `recovery.failed` | RecoveryService (D) | `fromSeq`, `taskIds` |
+| `recovery.state_reconciled` | RecoveryService (D) (C2) | `fromSeq`, `reason`, or `action`, `fallback`, `why` for one task |
 | `retry.scheduled` / `retry.exhausted` | RetryPolicy (D) | `attempt`, `delayMs` |
 | `limit.exceeded` | WorkflowEngine (P) | `limit`, `value` |
 | `report.generated` | ReportBuilder (A) | `formats`, `paths` |
@@ -703,6 +776,7 @@ stateDiagram-v2
   verifying --> interrupted
   verifying --> retry_pending: verification infrastructure error (retryable)
   rejected --> retry_pending: attempt < maxAttempts and reason retryable
+  rejected --> failed: retries_exhausted
   retry_pending --> queued: backoff elapsed (attempt+1)
   retry_pending --> failed: attempts exhausted
   interrupted --> retry_pending: recovery (stage restart)
@@ -716,11 +790,15 @@ stateDiagram-v2
   awaiting_human_review --> [*]
 ```
 
-**Terminal states:** `accepted`, `failed`, `skipped`, `cancelled`, `awaiting_human_review`, and `rejected` when no retry remains (it is then moved to `failed` with `stateReason: 'rejected_attempts_exhausted'` only if rejected repeatedly; a single rejected attempt with retries left goes to `retry_pending`).
+**Terminal states:** `accepted`, `failed`, `skipped`, `cancelled`, `awaiting_human_review`. `rejected` is never terminal: with retries left it goes to `retry_pending`, otherwise to `failed` with `stateReason: 'retries_exhausted'` (C5).
 
 **Forbidden transitions (throw `ILLEGAL_TRANSITION`, tested):** `rejected → accepted`, `failed → accepted`, `running → accepted` (skipping verification), any terminal → non-terminal except `interrupted`-originated recovery paths listed above, `awaiting_human_review → *` within a run. `interrupted → accepted` is only legal when `RecoveryService` supplies a persisted `VerificationResult` with `decision: 'accepted'` for the same `revision`.
 
 Every transition: (1) validated by `TaskStateMachine`, (2) persisted via `StateStore.update`, (3) emitted as `task.state_changed`, (4) followed by a checkpoint if the new state is terminal, `verifying`, or `interrupted`.
+
+**Attempts (C6):** only `TaskStateMachine` changes `attempt`, on `retry_pending → queued`; recovery never does. `keepAttempt` keeps the number for work that never started.
+
+**Resume (C14, C15, C21, C22):** `resumeSession` calls `RecoveryService.plan`, then `WorkflowEngine.resume(session, record)`, which calls `RecoveryService.apply(record)`; `apply` never calls the engine. The engine then makes every task that is not terminal runnable again. One it cannot reconcile goes to `awaiting_human_review` (`not_reconciled_by_recovery`). It also publishes an `accepted` task that has no pull request, from the stored `VerificationResult` with the same `taskId` and `executionId`.
 
 ---
 
@@ -738,6 +816,7 @@ Every transition: (1) validated by `TaskStateMachine`, (2) persisted via `StateS
 | `TIRION_NOT_INSTALLED`, `TIRION_AUTH_MISSING`, `TIRION_BAD_INVOCATION`, `TIRION_UNKNOWN_SESSION`, `TIRION_PERMISSION_DENIED` | config / auth / invalid_input / safety | no | C |
 | `TIRION_FAILED`, `TIRION_CONNECTION_LOST`, `TIRION_TIMEOUT`, `TIRION_OUTPUT_MALFORMED` | external_service / network / timeout | yes | C |
 | `TIRION_INTERRUPTED` | interrupted | yes (via recovery) | C |
+| `DEP_REGISTRY_UNAVAILABLE`, `DEP_AUDIT_UNAVAILABLE` (C3) | external_service | yes | C |
 | `OMEGA_INIT_FAILED`, `AGENT_UNAVAILABLE` | config / state | no | P |
 | `AGENT_RUN_FAILED`, `AGENT_MESSAGE_INVALID`, `HANDOFF_FAILED` | external_service / internal | yes / no / yes | P |
 | `TASK_DEPENDENCY_CYCLE`, `ILLEGAL_TRANSITION`, `RUN_LOCKED`, `RUN_NOT_FOUND` | state | no | P |
@@ -748,6 +827,7 @@ Every transition: (1) validated by `TaskStateMachine`, (2) persisted via `StateS
 | `PR_CREATE_FAILED` | external_service | yes | D |
 | `STATE_CORRUPT`, `STATE_INCOMPATIBLE`, `CHECKPOINT_WRITE_FAILED`, `RECOVERY_UNSAFE`, `RETRY_LIMIT_EXCEEDED` | state | no | D |
 | `REPORT_SCHEMA_INVALID`, `REPORT_WRITE_FAILED` | internal | no | A |
+| `NOT_IMPLEMENTED` (C3) | internal | no | all |
 
 `ErrorCode` is the union of the codes above, exported from `src/contracts/errors.ts`. Adding a code requires updating this table.
 
@@ -773,6 +853,12 @@ Every transition: (1) validated by `TaskStateMachine`, (2) persisted via `StateS
   "flaky": { "maxReruns": 5, "minRuns": 5, "verifyRuns": 10 }
 }
 ```
+
+The type `NightGuardConfig` is in `src/contracts/config.ts` (C8); loading it is Agneay's.
+
+`verification` also accepts `installCommand` (runs first in every new worktree; default from the lock file, `""` never installs) and `junitPath` (the JUnit report of the test command, relative to the worktree). `buildCommand` and `testCommand` have no default: without them the commands are found in the target's `package.json` (C27).
+
+`maxDurationMinutes` and `maxTasksPerRun` apply to each process that works on a run, not to the run: a resume starts both again (C20).
 
 Precedence: CLI flag > environment variable > config file > built-in default. Hard caps enforced by schema: `maxConcurrentTasks ≤ 3`, `maxAttempts ≤ 5`, `maxTasksPerRun ≤ 100`, `maxDurationMinutes ≤ 720`, `tirion.timeoutSec ≤ 3600`. Model value is a default; `OMEGA_MODEL` overrides it.
 
