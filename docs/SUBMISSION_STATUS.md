@@ -37,7 +37,8 @@ SonarQube or GitHub at work.
 Say on screen and aloud that the services are stand-ins.
 
 1. README: what NightGuard does (30 s).
-2. `pnpm build`, then `pnpm test:e2e tests/e2e/kill.e2e.test.ts`: kill and resume (90 s).
+2. `pnpm build`, then `pnpm exec tsx scripts/demo-kill-resume.ts`: kill and resume (90 s). The status right after the kill still
+   says `running`; point at the heartbeat, which no longer moves.
 3. `docs/evidence/F13/`: the one real Tirion repair, started by a script and not by NightGuard (40 s).
 4. What is missing, from the list above (20 s).
 
