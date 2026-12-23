@@ -35,6 +35,13 @@ export interface LockInfo {
   createdAt: string;
 }
 
+/** What is at the lock's path. `free` and `busy` are never stale: there is nothing to delete, or nothing is known. */
+type LockFile =
+  | { state: 'free' }
+  | { state: 'busy' } // could not be read just now, e.g. a virus scanner has it open on Windows
+  | { state: 'held'; info: LockInfo }
+  | { state: 'unreadable'; ageMs: number };
+
 export interface CreateSessionInput {
   repositoryId: string;
   baseSha: string;
@@ -50,6 +57,15 @@ export function isPidAlive(pid: number): boolean {
     return true;
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'EPERM'; // exists, owned by someone else
+  }
+}
+
+function parseLock(text: string): LockInfo | null {
+  try {
+    const v = JSON.parse(text) as Partial<LockInfo> | null;
+    return typeof v?.pid === 'number' && typeof v.runId === 'string' ? (v as LockInfo) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -152,12 +168,8 @@ export class SessionManager {
   }
 
   async readLock(repositoryId: string): Promise<LockInfo | null> {
-    try {
-      const v = JSON.parse(await readFile(this.lockPath(repositoryId), 'utf8')) as Partial<LockInfo>;
-      return typeof v.pid === 'number' && typeof v.runId === 'string' ? (v as LockInfo) : null;
-    } catch {
-      return null;
-    }
+    const file = await this.inspect(repositoryId);
+    return file.state === 'held' ? file.info : null;
   }
 
   /** Removes the lock only when it belongs to `runId` (never another run's lock). */
@@ -187,8 +199,9 @@ export class SessionManager {
         if (mine?.runId === runId && mine.pid === info.pid) return ok(undefined);
         continue; // never expected; re-check rather than assume ownership
       }
-      const held = await this.readLock(repositoryId);
-      if (held && this.alive(held.pid)) {
+      const file = await this.inspect(repositoryId);
+      if (file.state === 'held' && this.alive(file.info.pid)) {
+        const held = file.info;
         return fail(
           makeError(
             'RUN_LOCKED',
@@ -202,14 +215,14 @@ export class SessionManager {
           ),
         );
       }
-      if (!held && !(await this.olderThan(path, LOCK_UNREADABLE_GRACE_MS))) {
+      if (file.state === 'unreadable' && !this.isStale(file)) {
         return fail(
           makeError('RUN_LOCKED', `lock ${path} is being created by another process`, C, 'acquire', {
             runId,
           }),
         );
       }
-      await this.breakStale(repositoryId);
+      if (this.isStale(file)) await this.breakStale(repositoryId);
       await new Promise((r) => setTimeout(r, 5 + Math.floor(Math.random() * 20)));
     }
     return fail(makeError('RUN_LOCKED', `lock ${path} could not be acquired`, C, 'acquire', { runId }));
@@ -251,29 +264,45 @@ export class SessionManager {
     try {
       await mkdir(guard);
     } catch (err) {
-      if (
-        (err as NodeJS.ErrnoException).code === 'EEXIST' &&
-        (await this.olderThan(guard, LOCK_BREAK_STALE_MS))
-      ) {
+      const age = (err as NodeJS.ErrnoException).code === 'EEXIST' ? await this.ageOf(guard) : null;
+      if (age !== null && age > LOCK_BREAK_STALE_MS) {
         await rmdir(guard).catch(() => undefined); // left by a crashed breaker
       }
       return; // someone else is breaking it; retry the create
     }
     try {
-      const held = await this.readLock(repositoryId);
-      const stale = held ? !this.alive(held.pid) : await this.olderThan(path, LOCK_UNREADABLE_GRACE_MS);
-      if (stale) await rm(path, { force: true });
+      // Gone by now: another process broke it, and the next lock at this path belongs to somebody alive.
+      if (this.isStale(await this.inspect(repositoryId))) await rm(path, { force: true });
     } finally {
       await rmdir(guard).catch(() => undefined);
     }
   }
 
-  private async olderThan(path: string, ms: number): Promise<boolean> {
+  private async inspect(repositoryId: string): Promise<LockFile> {
+    const path = this.lockPath(repositoryId);
+    let text: string;
     try {
-      const st = await stat(path);
-      return Date.now() - st.mtimeMs > ms; // real file age, independent of an injected clock
+      text = await readFile(path, 'utf8');
+    } catch (err) {
+      return { state: (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'free' : 'busy' };
+    }
+    const info = parseLock(text);
+    if (info) return { state: 'held', info };
+    const ageMs = await this.ageOf(path);
+    return ageMs === null ? { state: 'free' } : { state: 'unreadable', ageMs };
+  }
+
+  private isStale(file: LockFile): boolean {
+    if (file.state === 'held') return !this.alive(file.info.pid);
+    return file.state === 'unreadable' && file.ageMs > LOCK_UNREADABLE_GRACE_MS;
+  }
+
+  /** Real file age, independent of an injected clock; null when there is no such file. */
+  private async ageOf(path: string): Promise<number | null> {
+    try {
+      return Date.now() - (await stat(path)).mtimeMs;
     } catch {
-      return true; // gone
+      return null;
     }
   }
 

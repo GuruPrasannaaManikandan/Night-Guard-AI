@@ -55,18 +55,19 @@ branch adds what it needs around it:
 | Check | Result | Services |
 |---|---|---|
 | typecheck, lint, format, import cycles, build | passed | none |
-| `pnpm test` | before #9 was added, on Windows: 605 passed, 0 failed, 20 skipped. For `6f95fb1` in CI: 613 passed on Ubuntu, 608 on Windows | stand-ins; git, npm and processes are real |
-| `pnpm test:e2e` | 9 of 9 passed: run, `--dry-run`, detach, stop, kill, resume, report | stand-ins for the model, SonarQube, GitHub and Tirion (see [04](04-cli-integration.md)); Omega itself is real |
+| `pnpm test` | before #9 was added, on Windows: 605 passed, 0 failed, 20 skipped. For `6f95fb1` in CI: 613 passed on Ubuntu, 608 on Windows. For `9a9da9f` (after the [release audit](06-release-audit.md)) in CI: 626 passed, 16 skipped on Ubuntu; 620 passed, 22 skipped on Windows | stand-ins; git, npm and processes are real |
+| `pnpm test:e2e` | 9 of 9 passed: run, `--dry-run`, detach, stop, kill, resume, report. For `9a9da9f`: 10 of 10 | stand-ins for the model, SonarQube, GitHub and Tirion (see [04](04-cli-integration.md)); Omega itself is real |
 | `tests/crash/engine.crash.test.ts` with `NG_CRASH_ENGINE=1` | 5 of 5 passed: killed in five states and resumed in a new process | stand-ins |
 
 **No test here talked to a real SonarQube, GitHub, Tirion or model.** This branch was not run on Linux by hand; CI does that.
 
 ## Open
 
+Two items that were listed here, tokens in the environment of git and `Git.worktreeRemove`, were fixed in the
+[release audit](06-release-audit.md).
+
 | Issue | Where | How to see it |
 |---|---|---|
-| git is started with all variables, tokens included, so a hook in the target repository can read them | `src/repository/git.ts` (`ExecaGit.run`) | Put `echo "$SONAR_TOKEN" > /tmp/seen` into the target's `.git/hooks/pre-commit` and let a repair commit. Before removing them, decide what `git push` needs: a credential helper may use `GITHUB_TOKEN`. |
-| `Git.worktreeRemove` still follows junctions on Windows | `src/repository/git.ts` | Nothing calls it. Use `WorkspaceManager` instead, or remove it. |
 | Ctrl+C of a complete run on Linux has no end-to-end test | `tests/e2e/` | The engine alone is tested in `tests/runtime/runSession.int.test.ts`: first SIGTERM 0, second 130 (skipped on Windows, runs in CI on Ubuntu). |
 | The engine does not use `FileStateStore.readArtifact` (C12); its signature also differs from the proposal | `src/orchestration/WorkflowEngine.ts`, `src/persistence/FileStateStore.ts` | After a kill between repair and verification the repair is done again: safe, but slower. |
 | NightGuard has not made the second scan of F14 on the real SonarQube yet | `src/repair/fullScan.ts` | Set the branch pattern, run one repair on demo-target and look at `issueResolution` in `runs/<runId>/verification/*/result.json`. |

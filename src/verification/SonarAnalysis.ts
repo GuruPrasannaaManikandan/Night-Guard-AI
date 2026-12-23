@@ -4,6 +4,9 @@ import type { AnalysisResult, QualityGateResult } from '../contracts/verificatio
 import type { CommandRunner } from './CommandRunner.js';
 import { mapQualityGate, type SonarProjectStatus } from './QualityGate.js';
 
+/** A fixed version: the scanner gets SONAR_TOKEN, and a release in the middle of a night must not change a run. */
+export const SCANNER_PACKAGE = '@sonar/scan@5.1.0';
+
 /** Port to Chetan's SonarClient. */
 export interface SonarClientPort {
   getCeTask(ceTaskId: string): Promise<
@@ -101,7 +104,7 @@ export class SonarAnalysis {
         argv: [
           'npx',
           '--yes',
-          '@sonar/scan',
+          SCANNER_PACKAGE,
           `-Dsonar.organization=${this.cfg.organization}`,
           `-Dsonar.projectKey=${this.cfg.projectKey}`,
           `-Dsonar.working.directory=${workDir}`,

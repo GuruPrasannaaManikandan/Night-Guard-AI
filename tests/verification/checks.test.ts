@@ -237,6 +237,8 @@ describe('SonarQube analysis + quality gate (F57, F58)', () => {
     expect(r.analysis.status).toBe('failed');
     expect(runner.calls[0]!.secretEnv).toEqual({ SONAR_TOKEN: 'tok' });
     expect(runner.calls[0]!.argv.join(' ')).not.toContain('tok');
+    // Never the newest version of the day: this program gets the token.
+    expect(runner.calls[0]!.argv[2]).toMatch(/^@sonar\/scan@\d+\.\d+\.\d+$/);
   });
   it('falls back to pull_request analysis when the branch scan fails and a PR exists', async () => {
     const runner = fakeRunner(1);

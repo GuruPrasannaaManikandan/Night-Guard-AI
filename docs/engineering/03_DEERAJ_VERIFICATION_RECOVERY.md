@@ -61,7 +61,7 @@ export interface CommandRunner { run(spec: CommandSpec, signal?: AbortSignal): P
 ### 2.3 SonarQube analysis and quality gate (F57, F58)
 
 Primary (`sonar.analysisMode: "branch"`):
-1. In the worktree: `npx --yes @sonar/scan -Dsonar.organization=<org> -Dsonar.projectKey=<key> -Dsonar.branch.name=<branch> -Dsonar.host.url=https://sonarcloud.io` with `SONAR_TOKEN` in the child env (scanner only).
+1. In the worktree: `npx --yes @sonar/scan@<pinned version> -Dsonar.organization=<org> -Dsonar.projectKey=<key> -Dsonar.branch.name=<branch> -Dsonar.host.url=https://sonarcloud.io` with `SONAR_TOKEN` in the child env (scanner only).
 2. Read `.scannerwork/report-task.txt` → `ceTaskId`.
 3. Poll `SonarClient.getCeTask(ceTaskId)` every 10 s up to `qualityGateTimeoutSec` → `SUCCESS` (+`analysisId`) / `FAILED` / timeout ⇒ `pending` then `unavailable`.
 4. `SonarClient.getQualityGate({ analysisId })` → `OK`→`passed`, `ERROR`→`failed`, `NONE`/HTTP error/timeout → `unavailable`.
