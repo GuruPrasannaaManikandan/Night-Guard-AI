@@ -149,6 +149,12 @@ pnpm compare-report runs/<runId>
 
 Authoritative shared contract: [docs/engineering/INTEGRATION_MATRIX.md](docs/engineering/INTEGRATION_MATRIX.md).
 
+## AI Tools Used
+
+Most of NightGuard's code was written with Claude Code; see the `Co-Authored-By` lines in the history. In the product itself, code repairs are delegated to Tirion and the agents run on Omega. The one repair recorded with real Tirion so far ([docs/evidence/F13](docs/evidence/F13/README.md)) was started by a script, not by NightGuard. A full NightGuard run against the real services, and the six-hour unattended run, have not been done.
+
+---
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
