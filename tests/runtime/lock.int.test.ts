@@ -27,6 +27,9 @@ interface ChildResult {
 interface Child {
   ready: Promise<void>;
   go(): void;
+  /** Ends the process without warning; returns once it is gone. Its `result` is then never read. */
+  kill(): Promise<void>;
+  pid: number;
   result: Promise<ChildResult>;
 }
 
@@ -65,7 +68,25 @@ function child(locksDir: string, holdMs: number, startAt = 0): Child {
       resolve(JSON.parse(line) as ChildResult);
     });
   });
-  return { ready, go: () => p.stdin.end('go\n'), result };
+  const kill = async () => {
+    result.catch(() => undefined);
+    const gone = new Promise((r) => p.on('exit', r));
+    p.kill('SIGKILL');
+    await gone;
+  };
+  return { ready, go: () => p.stdin.end('go\n'), kill, pid: p.pid as number, result };
+}
+
+/** A process that has the lock and keeps it until it is killed. */
+async function holder(locksDir: string): Promise<{ kid: Child; runId: string }> {
+  const kid = child(locksDir, 60_000);
+  await kid.ready;
+  kid.go();
+  for (const end = Date.now() + 15_000; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) {
+    const lock = await manager(locksDir).readLock(REPO);
+    if (lock?.pid === kid.pid) return { kid, runId: lock.runId };
+  }
+  throw new Error('the holder did not get the lock');
 }
 
 /** Every child is loaded first, then all are released together, so their acquires really race. */
@@ -131,6 +152,34 @@ describe('F75 repository lock across real processes', () => {
     expect(results.filter((r) => r.ok)).toHaveLength(1);
     expect(results.filter((r) => !r.ok).every((r) => r.code === 'RUN_LOCKED')).toBe(true);
   }, 30_000);
+
+  it('the holder is killed: its lock stays, and exactly one of 8 racing processes takes it over', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ng-lock-'));
+    const { kid, runId } = await holder(dir);
+    await kid.kill();
+    expect((await manager(dir).readLock(REPO))?.runId).toBe(runId);
+    const results = await race(dir, 8, 1_500);
+    expectNoOverlap(results);
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(results.filter((r) => !r.ok).every((r) => r.code === 'RUN_LOCKED')).toBe(true);
+    expect(existsSync(join(dir, `${REPO}.lock.break`))).toBe(false);
+  }, 45_000);
+
+  it('resume: refused while the process lives, however old its lock is; possible once it was killed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ng-lock-'));
+    const { kid, runId } = await holder(dir);
+    const hoursAgo = new Date(Date.now() - 6 * 3_600_000);
+    utimesSync(join(dir, `${REPO}.lock`), hoursAgo, hoursAgo);
+    const early = await manager(dir).lockForResume(REPO, runId);
+    expect(!early.ok && early.error.code).toBe('RUN_LOCKED');
+    expect((await manager(dir).readLock(REPO))?.pid).toBe(kid.pid);
+
+    await kid.kill();
+    expect((await manager(dir).lockForResume(REPO, runId)).ok).toBe(true);
+    expect(await manager(dir).readLock(REPO)).toMatchObject({ runId, pid: process.pid });
+    await manager(dir).release(REPO, runId);
+    expect(existsSync(join(dir, `${REPO}.lock`))).toBe(false);
+  }, 45_000);
 
   it('sequential runs: the next process gets the lock once the holder released it', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ng-lock-'));
